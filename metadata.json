@@ -1,0 +1,8 @@
+{
+  "name": "Remix FrameCut",
+  "description": "AI video clipping and repurposing studio that transforms long-form videos and podcasts into captioned short-form clips with virality scoring and real-time export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

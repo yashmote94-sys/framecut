@@ -1,0 +1,257 @@
+import { useState } from 'react';
+import { TopBar } from './components/TopBar';
+import type { StudioView } from './components/TopBar';
+import { IngestionView } from './components/IngestionView';
+import { LiveMonitorView } from './components/LiveMonitorView';
+import { ClipEditorView } from './components/ClipEditorView';
+import { TemplatesView } from './components/TemplatesView';
+import { ExportsView } from './components/ExportsView';
+import { SAMPLE_PROJECTS } from './data/sampleProjects';
+import type {
+  AspectRatio,
+  CaptionThemeConfig,
+  ClipCandidate,
+  ClipLengthPreference,
+  ExportedClipItem,
+  StudioProject,
+} from './types/studio';
+import { prepareMediaForTranscription } from './utils/audioExtractor';
+import { parseApiResponse } from './utils/safeFetch';
+
+export default function App() {
+  const [activeView, setActiveView] = useState<StudioView>('studio');
+  const [projects, setProjects] = useState<StudioProject[]>(SAMPLE_PROJECTS);
+  const [activeProjectId, setActiveProjectId] = useState<string>(
+    SAMPLE_PROJECTS[0].id
+  );
+  const [exportsList, setExportsList] = useState<ExportedClipItem[]>([]);
+  const [isLiveMonitoring, setIsLiveMonitoring] = useState(false);
+
+  const [captionTheme, setCaptionTheme] = useState<CaptionThemeConfig>({
+    styleId: 'bold-pop',
+    accentColor: '#B8FF3B',
+    position: 'bottom',
+    fontScale: 1.0,
+    uppercase: true,
+    showSpeakerLabel: false,
+  });
+
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [processingStep, setProcessingStep] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const activeProject =
+    projects.find((p) => p.id === activeProjectId) || projects[0];
+
+  const handleOpenProject = (project: StudioProject) => {
+    setProjects((prev) =>
+      prev.some((p) => p.id === project.id) ? prev : [project, ...prev]
+    );
+    setActiveProjectId(project.id);
+    setActiveView('editor');
+  };
+
+  const handleProcessUpload = async (
+    file: File,
+    options: {
+      lengthPreference: ClipLengthPreference;
+      topicFocus: string;
+      aspectRatio: AspectRatio;
+    }
+  ) => {
+    setErrorMsg(null);
+    setIsProcessing(true);
+
+    try {
+      setProcessingStep('Extracting compact audio track in browser...');
+      const prepared = await prepareMediaForTranscription(file);
+
+      setProcessingStep('Transcribing speech & scoring viral clips...');
+      const formData = new FormData();
+      formData.append('media', prepared.blob, prepared.filename);
+      formData.append('durationSec', String(prepared.durationSec));
+      formData.append('lengthPreference', options.lengthPreference);
+      formData.append('sourceTitle', file.name.replace(/\.[^/.]+$/, ''));
+      if (options.topicFocus.trim()) {
+        formData.append('topicFocus', options.topicFocus.trim());
+      }
+
+      const res = await fetch('/api/transcribe', {
+        method: 'POST',
+        body: formData,
+      });
+      const parsed = await parseApiResponse(res);
+      if (!parsed.ok || !parsed.data) {
+        throw new Error(parsed.error || 'Failed to transcribe uploaded media.');
+      }
+      const data = parsed.data;
+
+      const videoObjectUrl = file.type.startsWith('video/')
+        ? URL.createObjectURL(file)
+        : undefined;
+
+      const newProject: StudioProject = {
+        id: `proj-${Date.now()}`,
+        title: data.projectTitle || file.name.replace(/\.[^/.]+$/, ''),
+        sourceType: 'upload',
+        videoUrl: videoObjectUrl,
+        coverImageUrl: videoObjectUrl
+          ? undefined
+          : '/src/assets/images/sample_podcast_studio_1794931725612.jpg',
+        durationSec: data.durationSec || prepared.durationSec,
+        speakerCount: data.speakerCount || 1,
+        createdAt: new Date().toISOString(),
+        fullTranscript: data.transcript || '',
+        clips: data.clips || [],
+      };
+
+      setProjects((prev) => [newProject, ...prev]);
+      setActiveProjectId(newProject.id);
+      setActiveView('editor');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to process media file.');
+    } finally {
+      setIsProcessing(false);
+      setProcessingStep('');
+    }
+  };
+
+  const handleProcessTranscript = async (
+    transcript: string,
+    title: string,
+    options: {
+      lengthPreference: ClipLengthPreference;
+      topicFocus: string;
+      aspectRatio: AspectRatio;
+      sourceUrl?: string;
+      coverImageUrl?: string;
+    }
+  ) => {
+    setErrorMsg(null);
+    setIsProcessing(true);
+    setProcessingStep('Segmenting script & ranking viral moments...');
+
+    try {
+      const res = await fetch('/api/analyze-transcript', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          transcript,
+          sourceTitle: title,
+          lengthPreference: options.lengthPreference,
+          topicFocus: options.topicFocus.trim() || undefined,
+        }),
+      });
+      const parsed = await parseApiResponse(res);
+      if (!parsed.ok || !parsed.data) {
+        throw new Error(parsed.error || 'Failed to analyze transcript.');
+      }
+      const data = parsed.data;
+
+      const newProject: StudioProject = {
+        id: `proj-${Date.now()}`,
+        title: data.projectTitle || title,
+        sourceType: options.sourceUrl ? 'url' : 'transcript',
+        sourceUrl: options.sourceUrl,
+        coverImageUrl:
+          options.coverImageUrl ||
+          '/src/assets/images/sample_creator_desk_1794931725735.jpg',
+        durationSec: data.durationSec || 60,
+        speakerCount: data.speakerCount || 1,
+        createdAt: new Date().toISOString(),
+        fullTranscript: transcript,
+        clips: data.clips || [],
+      };
+
+      setProjects((prev) => [newProject, ...prev]);
+      setActiveProjectId(newProject.id);
+      setActiveView('editor');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to analyze transcript.');
+    } finally {
+      setIsProcessing(false);
+      setProcessingStep('');
+    }
+  };
+
+  const handleUpdateClip = (
+    clipId: string,
+    updater: (clip: ClipCandidate) => ClipCandidate
+  ) => {
+    setProjects((prev) =>
+      prev.map((proj) => {
+        if (proj.id !== activeProject.id) return proj;
+        return {
+          ...proj,
+          clips: proj.clips.map((c) => (c.id === clipId ? updater(c) : c)),
+        };
+      })
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-[#090A0D] text-slate-100">
+      <TopBar
+        activeView={activeView}
+        onNavigate={setActiveView}
+        onNewProject={() => setActiveView('studio')}
+        exportCount={exportsList.length}
+        hasActiveProject={Boolean(activeProject)}
+        isLiveMonitoring={isLiveMonitoring}
+      />
+
+      {activeView === 'studio' && (
+        <IngestionView
+          projects={projects}
+          onOpenProject={handleOpenProject}
+          onProcessUpload={handleProcessUpload}
+          onProcessTranscript={handleProcessTranscript}
+          isProcessing={isProcessing}
+          processingStep={processingStep}
+          errorMsg={errorMsg}
+          onClearError={() => setErrorMsg(null)}
+        />
+      )}
+
+      {/* Keep LiveMonitorView mounted so active stream capture & WebSocket persist across tab switches */}
+      <div className={activeView === 'live' ? 'block' : 'hidden'}>
+        <LiveMonitorView
+          captionTheme={captionTheme}
+          onClipExported={(item) => setExportsList((prev) => [item, ...prev])}
+          onOpenClipInEditor={handleOpenProject}
+          onMonitoringStateChange={setIsLiveMonitoring}
+        />
+      </div>
+
+      {activeView === 'editor' && activeProject && (
+        <ClipEditorView
+          key={activeProject.id}
+          project={activeProject}
+          captionTheme={captionTheme}
+          onUpdateCaptionTheme={setCaptionTheme}
+          onUpdateClip={handleUpdateClip}
+          onClipExported={(item) => setExportsList((prev) => [item, ...prev])}
+          onGoToExports={() => setActiveView('exports')}
+        />
+      )}
+
+      {activeView === 'templates' && (
+        <TemplatesView
+          captionTheme={captionTheme}
+          onUpdateCaptionTheme={setCaptionTheme}
+          onApplyToEditor={() => setActiveView('editor')}
+        />
+      )}
+
+      {activeView === 'exports' && (
+        <ExportsView
+          exportsList={exportsList}
+          onBackToEditor={() => setActiveView('editor')}
+          onUpdateExportItem={(id, updater) =>
+            setExportsList((prev) => prev.map((it) => (it.id === id ? updater(it) : it)))
+          }
+        />
+      )}
+    </div>
+  );
+}
