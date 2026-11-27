@@ -5,9 +5,12 @@ import type {
   CaptionSegment,
   CaptionThemeConfig,
   ClipCandidate,
+  CropBox,
+  FacecamPosition,
   ReframeMode,
 } from '../types/studio';
 import { formatTimecode } from '../utils/timecode';
+import { getFacecamCropBox, getGameplayCropBox } from '../utils/facecamLayout';
 
 interface VideoPreviewStageProps {
   videoUrl?: string;
@@ -16,6 +19,9 @@ interface VideoPreviewStageProps {
   aspectRatio: AspectRatio;
   reframeMode: ReframeMode;
   reframeFocusX: number;
+  facecamPosition?: FacecamPosition;
+  facecamBox?: CropBox;
+  gameplayBox?: CropBox;
   captionTheme: CaptionThemeConfig;
   showSafeZone: boolean;
   currentTime: number;
@@ -36,6 +42,9 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
   aspectRatio,
   reframeMode,
   reframeFocusX,
+  facecamPosition,
+  facecamBox,
+  gameplayBox,
   captionTheme,
   showSafeZone,
   currentTime,
@@ -49,34 +58,70 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
   onChangeBounds,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const facecamVideoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const clipDuration = Math.max(1, clip.endSec - clip.startSec);
   const relativeTime = Math.max(0, Math.min(clipDuration, currentTime - clip.startSec));
 
-  // Sync HTML5 video playback when videoUrl is present
+  const viralEdit = clip.viralEdit;
+  const viralEnabled = Boolean(viralEdit && viralEdit.enabled !== false);
+  const inHookWindow = Boolean(
+    viralEnabled &&
+      viralEdit?.hookBanner &&
+      relativeTime <= Math.min(3.2, clipDuration * 0.4)
+  );
+  const inPeak = Boolean(
+    viralEnabled &&
+      viralEdit?.peakMoment &&
+      currentTime >= viralEdit.peakMoment.startSec &&
+      currentTime <= viralEdit.peakMoment.endSec
+  );
+  const inTeaser = Boolean(
+    viralEnabled &&
+      viralEdit?.retentionTeaser &&
+      !inHookWindow &&
+      !inPeak &&
+      clipDuration >= 14 &&
+      relativeTime >= clipDuration * 0.36 &&
+      relativeTime <= clipDuration * 0.36 + 2.4
+  );
+  const progressPct = Math.max(0, Math.min(100, (relativeTime / clipDuration) * 100));
+
+  // Sync HTML5 video playback (and facecam stacked mirror) when videoUrl is present
   useEffect(() => {
     const vid = videoRef.current;
+    const faceVid = facecamVideoRef.current;
     if (!vid || !videoUrl) return;
     vid.muted = isMuted;
+    if (faceVid) faceVid.muted = true;
     if (isPlaying) {
       if (vid.currentTime < clip.startSec || vid.currentTime >= clip.endSec) {
         vid.currentTime = clip.startSec;
       }
+      if (faceVid) {
+        faceVid.currentTime = vid.currentTime;
+        void faceVid.play().catch(() => {});
+      }
       void vid.play().catch(() => {});
     } else {
       vid.pause();
+      faceVid?.pause();
     }
-  }, [isPlaying, videoUrl, isMuted, clip.id]);
+  }, [isPlaying, videoUrl, isMuted, clip.id, reframeMode]);
 
-  // Keep video element synced on manual seek
+  // Keep video elements synced on manual seek
   useEffect(() => {
     const vid = videoRef.current;
+    const faceVid = facecamVideoRef.current;
     if (!vid || !videoUrl) return;
     if (Math.abs(vid.currentTime - currentTime) > 0.35) {
       vid.currentTime = currentTime;
     }
-  }, [currentTime, videoUrl]);
+    if (faceVid && Math.abs(faceVid.currentTime - currentTime) > 0.25) {
+      faceVid.currentTime = currentTime;
+    }
+  }, [currentTime, videoUrl, reframeMode]);
 
   // Sync Gemini TTS WAV audio for sample/transcript clips
   useEffect(() => {
@@ -146,8 +191,69 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
       ? 'top-1/2 -translate-y-1/2'
       : 'bottom-[16%]';
 
+  const buildCropMediaStyle = (box: CropBox): React.CSSProperties => ({
+    position: 'absolute',
+    maxWidth: 'none',
+    width: `${(1 / box.w) * 100}%`,
+    height: `${(1 / box.h) * 100}%`,
+    left: `${-(box.x / box.w) * 100}%`,
+    top: `${-(box.y / box.h) * 100}%`,
+    objectFit: 'cover',
+  });
+
+  const activeFaceBox =
+    reframeMode === 'face-gameplay' && aspectRatio === '9:16'
+      ? getFacecamCropBox(facecamPosition || clip.facecamPosition || 'bottom-left', facecamBox || clip.facecamBox)
+      : null;
+  const activeGameBox = getGameplayCropBox(
+    facecamPosition || clip.facecamPosition || 'bottom-left',
+    gameplayBox || clip.gameplayBox
+  );
+
   const renderMediaLayer = () => {
     if (videoUrl) {
+      if (activeFaceBox) {
+        return (
+          <div className="flex h-full w-full flex-col bg-black">
+            <div className="relative h-[36%] w-full overflow-hidden border-b border-white/20">
+              <video
+                ref={facecamVideoRef}
+                src={videoUrl}
+                muted
+                playsInline
+                style={buildCropMediaStyle(activeFaceBox)}
+              />
+            </div>
+            <div className="relative h-[64%] w-full overflow-hidden">
+              <video
+                ref={videoRef}
+                src={videoUrl}
+                playsInline
+                onTimeUpdate={(e) => {
+                  const t = e.currentTarget.currentTime;
+                  if (t >= clip.endSec) {
+                    e.currentTarget.currentTime = clip.startSec;
+                    if (facecamVideoRef.current) {
+                      facecamVideoRef.current.currentTime = clip.startSec;
+                    }
+                    onTimeUpdate(clip.startSec);
+                  } else {
+                    if (
+                      facecamVideoRef.current &&
+                      Math.abs(facecamVideoRef.current.currentTime - t) > 0.2
+                    ) {
+                      facecamVideoRef.current.currentTime = t;
+                    }
+                    onTimeUpdate(t);
+                  }
+                }}
+                style={buildCropMediaStyle(activeGameBox)}
+              />
+            </div>
+          </div>
+        );
+      }
+
       if (reframeMode === 'fit-blur') {
         return (
           <>
@@ -198,6 +304,29 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
 
     // Studio Cover Frame (for Sample / Transcript Projects)
     const subtleScale = isPlaying ? 1 + (relativeTime / clipDuration) * 0.05 : 1;
+
+    if (activeFaceBox && coverImageUrl) {
+      return (
+        <div className="flex h-full w-full flex-col bg-black">
+          <div className="relative h-[36%] w-full overflow-hidden border-b border-white/20">
+            <img
+              src={coverImageUrl}
+              alt={clip.title}
+              referrerPolicy="no-referrer"
+              style={buildCropMediaStyle(activeFaceBox)}
+            />
+          </div>
+          <div className="relative h-[64%] w-full overflow-hidden">
+            <img
+              src={coverImageUrl}
+              alt={clip.title}
+              referrerPolicy="no-referrer"
+              style={buildCropMediaStyle(activeGameBox)}
+            />
+          </div>
+        </div>
+      );
+    }
 
     if (reframeMode === 'split' && aspectRatio === '9:16' && coverImageUrl) {
       return (
@@ -281,13 +410,56 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
       <div
         className={`relative overflow-hidden rounded-xl border border-white/15 bg-black shadow-2xl ${stageAspectClass}`}
       >
-        {renderMediaLayer()}
+        <div
+          className={`h-full w-full transition-all duration-200 ${
+            inPeak
+              ? 'scale-[1.12] contrast-105 saturate-125'
+              : viralEnabled
+              ? 'contrast-[1.03] saturate-[1.08]'
+              : ''
+          }`}
+        >
+          {renderMediaLayer()}
+        </div>
 
         {/* Contrast scrim for legible captions */}
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-1/2 bg-gradient-to-t from-black/80 via-black/30 to-transparent"
         />
+
+        {/* Viral Opening Hook Banner (0 - 3.2s) */}
+        {inHookWindow && viralEdit?.hookBanner && (
+          <div className="pointer-events-none absolute inset-x-3 top-4 z-20 flex justify-center">
+            <div className="rounded-lg border border-[#B8FF3B]/70 bg-black/85 px-3 py-1.5 text-center shadow-xl backdrop-blur-sm">
+              <span className="font-display text-xs font-extrabold uppercase tracking-wide text-[#B8FF3B]">
+                {viralEdit.hookBanner}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Mid-Clip Curiosity Retention Teaser */}
+        {inTeaser && viralEdit?.retentionTeaser && (
+          <div className="pointer-events-none absolute inset-x-3 top-4 z-20 flex justify-center">
+            <div className="rounded-lg border border-white/30 bg-black/85 px-3 py-1.5 text-center shadow-xl backdrop-blur-sm">
+              <span className="font-display text-[11px] font-extrabold uppercase tracking-wide text-white">
+                {viralEdit.retentionTeaser}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Peak Moment Callout Badge */}
+        {inPeak && viralEdit?.peakMoment?.label && (
+          <div className="pointer-events-none absolute inset-x-3 top-14 z-20 flex justify-center">
+            <div className="rounded-md bg-[#FF3B5C] px-2.5 py-1 text-center shadow-lg">
+              <span className="font-display text-[11px] font-black uppercase tracking-wider text-white">
+                {viralEdit.peakMoment.label}
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* Animated Word-by-Word Captions */}
         {activeSegment && (
@@ -309,12 +481,23 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
                   : ''
               }`}
               style={{
-                fontSize: `${Math.round(20 * captionTheme.fontScale)}px`,
+                fontSize: `${Math.round(
+                  (captionTheme.styleId === 'mrbeast'
+                    ? 22
+                    : captionTheme.styleId === 'clean'
+                    ? 18
+                    : 20) * captionTheme.fontScale
+                )}px`,
                 fontFamily:
-                  captionTheme.styleId === 'minimal-editorial'
+                  captionTheme.styleId === 'minimal-editorial' || captionTheme.styleId === 'clean'
                     ? 'var(--font-sans)'
                     : 'var(--font-display)',
-                fontWeight: captionTheme.styleId === 'minimal-editorial' ? 600 : 800,
+                fontWeight:
+                  captionTheme.styleId === 'minimal-editorial' || captionTheme.styleId === 'clean'
+                    ? 700
+                    : captionTheme.styleId === 'mrbeast' || captionTheme.styleId === 'impact'
+                    ? 900
+                    : 800,
               }}
             >
               {(activeSegment.words.length > 0
@@ -354,9 +537,24 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
                   );
                 }
 
-                const highlight =
-                  isWordActive ||
-                  (word.emphasis && captionTheme.styleId === 'bold-pop');
+                const isPopStyle =
+                  captionTheme.styleId === 'bold-pop' ||
+                  captionTheme.styleId === 'gta-neon' ||
+                  captionTheme.styleId === 'hormozi' ||
+                  captionTheme.styleId === 'mrbeast' ||
+                  captionTheme.styleId === 'impact';
+                const highlight = isWordActive || (word.emphasis && isPopStyle);
+
+                const textShadow =
+                  captionTheme.styleId === 'gta-neon'
+                    ? highlight
+                      ? `0 0 14px ${captionTheme.accentColor}, 0 2px 0 #12041A, 0 -2px 0 #12041A, 2px 0 0 #12041A, -2px 0 0 #12041A`
+                      : '0 2px 0 #12041A, 0 -2px 0 #12041A, 2px 0 0 #12041A, -2px 0 0 #12041A, 0 4px 12px rgba(0,0,0,0.9)'
+                    : captionTheme.styleId === 'mrbeast'
+                    ? '0 3px 0 #000, 0 -3px 0 #000, 3px 0 0 #000, -3px 0 0 #000, 2px 2px 0 #000, -2px -2px 0 #000, 0 6px 12px rgba(0,0,0,0.95)'
+                    : isPopStyle
+                    ? '0 2px 0 #000, 0 -2px 0 #000, 2px 0 0 #000, -2px 0 0 #000, 0 4px 10px rgba(0,0,0,0.9)'
+                    : '0 2px 8px rgba(0,0,0,0.85)';
 
                 return (
                   <span
@@ -365,13 +563,12 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
                     style={{
                       color: highlight ? captionTheme.accentColor : '#FFFFFF',
                       transform:
-                        isWordActive && captionTheme.styleId === 'bold-pop'
-                          ? 'scale(1.08)'
+                        isWordActive && isPopStyle
+                          ? captionTheme.styleId === 'mrbeast' || captionTheme.styleId === 'gta-neon'
+                            ? 'scale(1.12)'
+                            : 'scale(1.08)'
                           : 'scale(1)',
-                      textShadow:
-                        captionTheme.styleId === 'bold-pop'
-                          ? '0 2px 0 #000, 0 -2px 0 #000, 2px 0 0 #000, -2px 0 0 #000, 0 4px 10px rgba(0,0,0,0.9)'
-                          : '0 2px 8px rgba(0,0,0,0.85)',
+                      textShadow,
                     }}
                   >
                     {display}
@@ -379,6 +576,19 @@ export const VideoPreviewStage: React.FC<VideoPreviewStageProps> = ({
                 );
               })}
             </div>
+          </div>
+        )}
+
+        {/* Retention Progress Bar */}
+        {viralEnabled && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-1.5 bg-white/15">
+            <div
+              className="h-full transition-[width] duration-75"
+              style={{
+                width: `${progressPct}%`,
+                backgroundColor: captionTheme.accentColor || '#B8FF3B',
+              }}
+            />
           </div>
         )}
 

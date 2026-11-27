@@ -2,16 +2,15 @@ import { useState } from 'react';
 import { TopBar } from './components/TopBar';
 import type { StudioView } from './components/TopBar';
 import { IngestionView } from './components/IngestionView';
+import type { IngestionClipOptions } from './components/IngestionView';
 import { LiveMonitorView } from './components/LiveMonitorView';
 import { ClipEditorView } from './components/ClipEditorView';
 import { TemplatesView } from './components/TemplatesView';
 import { ExportsView } from './components/ExportsView';
 import { SAMPLE_PROJECTS } from './data/sampleProjects';
 import type {
-  AspectRatio,
   CaptionThemeConfig,
   ClipCandidate,
-  ClipLengthPreference,
   ExportedClipItem,
   StudioProject,
 } from './types/studio';
@@ -28,12 +27,13 @@ export default function App() {
   const [isLiveMonitoring, setIsLiveMonitoring] = useState(false);
 
   const [captionTheme, setCaptionTheme] = useState<CaptionThemeConfig>({
-    styleId: 'bold-pop',
-    accentColor: '#B8FF3B',
+    styleId: 'gta-neon',
+    accentColor: '#FF3E9D',
     position: 'bottom',
     fontScale: 1.0,
     uppercase: true,
     showSpeakerLabel: false,
+    language: 'auto',
   });
 
   const [isProcessing, setIsProcessing] = useState(false);
@@ -53,11 +53,7 @@ export default function App() {
 
   const handleProcessUpload = async (
     file: File,
-    options: {
-      lengthPreference: ClipLengthPreference;
-      topicFocus: string;
-      aspectRatio: AspectRatio;
-    }
+    options: IngestionClipOptions
   ) => {
     setErrorMsg(null);
     setIsProcessing(true);
@@ -66,12 +62,21 @@ export default function App() {
       setProcessingStep('Extracting compact audio track in browser...');
       const prepared = await prepareMediaForTranscription(file);
 
-      setProcessingStep('Transcribing speech & scoring viral clips...');
+      setProcessingStep(
+        options.analysisMode === 'fast'
+          ? 'Fast mode: transcribing & extracting viral clips...'
+          : 'Deep mode: transcribing speech, emotion spikes & ranking viral clips...'
+      );
       const formData = new FormData();
       formData.append('media', prepared.blob, prepared.filename);
       formData.append('durationSec', String(prepared.durationSec));
       formData.append('lengthPreference', options.lengthPreference);
       formData.append('sourceTitle', file.name.replace(/\.[^/.]+$/, ''));
+      formData.append('captionLanguage', options.captionLanguage || captionTheme.language || 'auto');
+      formData.append('mode', options.analysisMode);
+      formData.append('clipCount', String(options.clipCount));
+      formData.append('minLenSec', String(options.minLenSec));
+      formData.append('maxLenSec', String(options.maxLenSec));
       if (options.topicFocus.trim()) {
         formData.append('topicFocus', options.topicFocus.trim());
       }
@@ -90,6 +95,12 @@ export default function App() {
         ? URL.createObjectURL(file)
         : undefined;
 
+      const styledClips: ClipCandidate[] = (data.clips || []).map((c: ClipCandidate) => ({
+        ...c,
+        recommendedLayout: options.reframeMode,
+        facecamPosition: options.facecamPosition,
+      }));
+
       const newProject: StudioProject = {
         id: `proj-${Date.now()}`,
         title: data.projectTitle || file.name.replace(/\.[^/.]+$/, ''),
@@ -102,7 +113,9 @@ export default function App() {
         speakerCount: data.speakerCount || 1,
         createdAt: new Date().toISOString(),
         fullTranscript: data.transcript || '',
-        clips: data.clips || [],
+        defaultLayout: options.reframeMode,
+        facecamPosition: options.facecamPosition,
+        clips: styledClips,
       };
 
       setProjects((prev) => [newProject, ...prev]);
@@ -119,17 +132,15 @@ export default function App() {
   const handleProcessTranscript = async (
     transcript: string,
     title: string,
-    options: {
-      lengthPreference: ClipLengthPreference;
-      topicFocus: string;
-      aspectRatio: AspectRatio;
-      sourceUrl?: string;
-      coverImageUrl?: string;
-    }
+    options: IngestionClipOptions
   ) => {
     setErrorMsg(null);
     setIsProcessing(true);
-    setProcessingStep('Segmenting script & ranking viral moments...');
+    setProcessingStep(
+      options.analysisMode === 'fast'
+        ? 'Fast mode: segmenting & ranking viral moments...'
+        : 'Deep mode: segmenting script & ranking viral moments...'
+    );
 
     try {
       const res = await fetch('/api/analyze-transcript', {
@@ -138,8 +149,13 @@ export default function App() {
         body: JSON.stringify({
           transcript,
           sourceTitle: title,
+          durationSec: options.durationSec,
           lengthPreference: options.lengthPreference,
           topicFocus: options.topicFocus.trim() || undefined,
+          mode: options.analysisMode,
+          clipCount: options.clipCount,
+          minLenSec: options.minLenSec,
+          maxLenSec: options.maxLenSec,
         }),
       });
       const parsed = await parseApiResponse(res);
@@ -147,6 +163,12 @@ export default function App() {
         throw new Error(parsed.error || 'Failed to analyze transcript.');
       }
       const data = parsed.data;
+
+      const styledClips: ClipCandidate[] = (data.clips || []).map((c: ClipCandidate) => ({
+        ...c,
+        recommendedLayout: options.reframeMode,
+        facecamPosition: options.facecamPosition,
+      }));
 
       const newProject: StudioProject = {
         id: `proj-${Date.now()}`,
@@ -156,11 +178,13 @@ export default function App() {
         coverImageUrl:
           options.coverImageUrl ||
           '/src/assets/images/sample_creator_desk_1794931725735.jpg',
-        durationSec: data.durationSec || 60,
+        durationSec: data.durationSec || options.durationSec || 60,
         speakerCount: data.speakerCount || 1,
         createdAt: new Date().toISOString(),
         fullTranscript: transcript,
-        clips: data.clips || [],
+        defaultLayout: options.reframeMode,
+        facecamPosition: options.facecamPosition,
+        clips: styledClips,
       };
 
       setProjects((prev) => [newProject, ...prev]);
@@ -203,7 +227,10 @@ export default function App() {
       {activeView === 'studio' && (
         <IngestionView
           projects={projects}
+          captionTheme={captionTheme}
+          onUpdateCaptionTheme={setCaptionTheme}
           onOpenProject={handleOpenProject}
+          onSwitchToAutoCapture={() => setActiveView('live')}
           onProcessUpload={handleProcessUpload}
           onProcessTranscript={handleProcessTranscript}
           isProcessing={isProcessing}
@@ -217,6 +244,7 @@ export default function App() {
       <div className={activeView === 'live' ? 'block' : 'hidden'}>
         <LiveMonitorView
           captionTheme={captionTheme}
+          onUpdateCaptionTheme={setCaptionTheme}
           onClipExported={(item) => setExportsList((prev) => [item, ...prev])}
           onOpenClipInEditor={handleOpenProject}
           onMonitoringStateChange={setIsLiveMonitoring}

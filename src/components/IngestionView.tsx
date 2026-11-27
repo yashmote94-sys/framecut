@@ -9,32 +9,56 @@ import {
   AlertCircle,
   Clock,
   Scissors,
+  CheckCircle2,
+  Radio,
 } from 'lucide-react';
 import type {
   AspectRatio,
+  CaptionLanguage,
+  CaptionStyleId,
+  CaptionThemeConfig,
+  ClipAnalysisMode,
   ClipLengthPreference,
+  FacecamPosition,
+  ReframeMode,
   StudioProject,
 } from '../types/studio';
 import { formatDurationCompact } from '../utils/timecode';
 import { parseApiResponse } from '../utils/safeFetch';
+import {
+  CAPTION_LANGUAGE_OPTIONS,
+  CAPTION_STYLE_PRESETS,
+  FACECAM_PRESETS,
+  LAYOUT_OPTIONS,
+} from '../utils/facecamLayout';
+
+export interface IngestionClipOptions {
+  lengthPreference: ClipLengthPreference;
+  topicFocus: string;
+  aspectRatio: AspectRatio;
+  reframeMode: ReframeMode;
+  facecamPosition: FacecamPosition;
+  analysisMode: ClipAnalysisMode;
+  clipCount: number;
+  minLenSec: number;
+  maxLenSec: number;
+  captionLanguage: CaptionLanguage;
+  sourceUrl?: string;
+  coverImageUrl?: string;
+  durationSec?: number;
+}
 
 interface IngestionViewProps {
   projects: StudioProject[];
+  captionTheme: CaptionThemeConfig;
+  onUpdateCaptionTheme: (theme: CaptionThemeConfig) => void;
   onOpenProject: (project: StudioProject) => void;
-  onProcessUpload: (
-    file: File,
-    options: { lengthPreference: ClipLengthPreference; topicFocus: string; aspectRatio: AspectRatio }
-  ) => Promise<void>;
+  onSwitchToAutoCapture?: () => void;
+  onProcessUpload: (file: File, options: IngestionClipOptions) => Promise<void>;
   onProcessTranscript: (
     transcript: string,
     title: string,
-    options: {
-      lengthPreference: ClipLengthPreference;
-      topicFocus: string;
-      aspectRatio: AspectRatio;
-      sourceUrl?: string;
-      coverImageUrl?: string;
-    }
+    options: IngestionClipOptions
   ) => Promise<void>;
   isProcessing: boolean;
   processingStep: string;
@@ -46,7 +70,10 @@ type InputTab = 'upload' | 'url' | 'transcript';
 
 export const IngestionView: React.FC<IngestionViewProps> = ({
   projects,
+  captionTheme,
+  onUpdateCaptionTheme,
   onOpenProject,
+  onSwitchToAutoCapture,
   onProcessUpload,
   onProcessTranscript,
   isProcessing,
@@ -60,6 +87,12 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
 
   const [lengthPreference, setLengthPreference] = useState<ClipLengthPreference>('auto');
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('9:16');
+  const [reframeMode, setReframeMode] = useState<ReframeMode>('face-gameplay');
+  const [facecamPosition, setFacecamPosition] = useState<FacecamPosition>('bottom-left');
+  const [analysisMode, setAnalysisMode] = useState<ClipAnalysisMode>('deep');
+  const [clipCount, setClipCount] = useState<number>(4);
+  const [minLenSec, setMinLenSec] = useState<number>(20);
+  const [maxLenSec, setMaxLenSec] = useState<number>(54);
   const [topicFocus, setTopicFocus] = useState('');
 
   // URL tab state
@@ -69,6 +102,9 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
     author: string;
     thumbnailUrl: string;
     provider: string;
+    durationSec?: number;
+    autoTranscript?: string;
+    captionTrackLang?: string;
   } | null>(null);
   const [fetchingUrl, setFetchingUrl] = useState(false);
   const [urlTranscript, setUrlTranscript] = useState('');
@@ -80,10 +116,24 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
   // Track broken cover images for zero-broken-image fallback
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
+  const buildOptions = (extra?: Partial<IngestionClipOptions>): IngestionClipOptions => ({
+    lengthPreference,
+    topicFocus,
+    aspectRatio,
+    reframeMode,
+    facecamPosition,
+    analysisMode,
+    clipCount,
+    minLenSec,
+    maxLenSec,
+    captionLanguage: captionTheme.language || 'auto',
+    ...extra,
+  });
+
   const handleFileSelected = async (file: File | undefined) => {
     if (!file) return;
     onClearError();
-    await onProcessUpload(file, { lengthPreference, topicFocus, aspectRatio });
+    await onProcessUpload(file, buildOptions());
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -108,9 +158,17 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
         author: string;
         thumbnailUrl: string;
         provider: string;
+        durationSec?: number;
+        autoTranscript?: string;
+        captionTrackLang?: string;
       }>(res);
-      if (!parsed.ok || !parsed.data) throw new Error(parsed.error || 'Could not fetch video metadata.');
+      if (!parsed.ok || !parsed.data) {
+        throw new Error(parsed.error || 'Could not fetch video metadata.');
+      }
       setUrlInfo(parsed.data);
+      if (parsed.data.autoTranscript && !urlTranscript.trim()) {
+        setUrlTranscript(parsed.data.autoTranscript);
+      }
     } catch (err: any) {
       setUrlInfo({
         title: 'External Video Link',
@@ -130,13 +188,11 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
     await onProcessTranscript(
       urlTranscript,
       urlInfo?.title || 'Imported Video Link',
-      {
-        lengthPreference,
-        topicFocus,
-        aspectRatio,
+      buildOptions({
         sourceUrl: videoUrl.trim(),
         coverImageUrl: urlInfo?.thumbnailUrl || undefined,
-      }
+        durationSec: urlInfo?.durationSec,
+      })
     );
   };
 
@@ -146,27 +202,56 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
     await onProcessTranscript(
       scriptText,
       scriptTitle.trim() || 'Script Clip Project',
-      { lengthPreference, topicFocus, aspectRatio }
+      buildOptions()
     );
+  };
+
+  const applyLengthPreset = (pref: ClipLengthPreference) => {
+    setLengthPreference(pref);
+    if (pref === 'short') {
+      setMinLenSec(15);
+      setMaxLenSec(30);
+    } else if (pref === 'medium') {
+      setMinLenSec(28);
+      setMaxLenSec(54);
+    } else if (pref === 'long') {
+      setMinLenSec(45);
+      setMaxLenSec(60);
+    } else {
+      setMinLenSec(20);
+      setMaxLenSec(54);
+    }
   };
 
   return (
     <main className="mx-auto max-w-[1440px] px-6 py-10">
       {/* Studio Hero + Ingestion Container */}
       <section className="mb-14">
-        <div className="mb-8 flex flex-col gap-3 max-w-2xl">
-          <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-white [text-wrap:balance]">
-            Turn one long recording into ranked, captioned short-form clips.
-          </h1>
-          <p className="text-[15px] leading-relaxed text-slate-400">
-            Upload a video or podcast audio file, paste a video link with transcript, or drop in a script. FrameCut transcribes speech, scores hook retention, reframes for 9:16, and renders ready-to-post clips in your browser.
-          </p>
+        <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
+          <div className="flex flex-col gap-3 max-w-2xl">
+            <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-white [text-wrap:balance]">
+              Turn one long video or stream into viral Facecam + Gameplay Shorts.
+            </h1>
+            <p className="text-[15px] leading-relaxed text-slate-400">
+              Upload any MP4/MOV/audio recording, paste a YouTube link for auto-captions, or open Auto-Capture to record live streams & pre-recorded videos and auto-publish directly to YouTube Shorts.
+            </p>
+          </div>
+          {onSwitchToAutoCapture && (
+            <button
+              type="button"
+              onClick={onSwitchToAutoCapture}
+              className="inline-flex items-center gap-2 rounded-lg border border-[#B8FF3B]/40 bg-[#B8FF3B]/10 px-4 py-2.5 text-xs font-semibold text-[#B8FF3B] hover:bg-[#B8FF3B]/20 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Radio className="h-3.5 w-3.5" />
+              Auto-Capture & YT Shorts Auto-Upload
+            </button>
+          )}
         </div>
 
         {/* Main Ingestion Panel */}
         <div className="rounded-xl border border-white/10 bg-[#12141A] p-6">
-          {/* Source Switcher + Preferences Row */}
-          <div className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
+          {/* Source Switcher + Mode Row */}
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
             <div className="flex items-center gap-1 rounded-lg bg-[#090A0D] p-1 border border-white/10">
               <button
                 type="button"
@@ -178,7 +263,7 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
                 }`}
               >
                 <Upload className="h-3.5 w-3.5" />
-                Upload Media
+                Upload File
               </button>
               <button
                 type="button"
@@ -190,7 +275,7 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
                 }`}
               >
                 <LinkIcon className="h-3.5 w-3.5" />
-                Video Link + Transcript
+                YouTube / Video Link
               </button>
               <button
                 type="button"
@@ -206,30 +291,28 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
               </button>
             </div>
 
-            {/* Clip Config Controls */}
+            {/* Mode, Aspect & Length Quick Controls */}
             <div className="flex flex-wrap items-center gap-4">
               <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-400 whitespace-nowrap">Length</span>
+                <span className="text-xs text-slate-400 whitespace-nowrap">Mode</span>
                 <div className="flex items-center rounded-lg bg-[#090A0D] p-1 border border-white/10">
                   {(
                     [
-                      { id: 'auto', label: 'Auto' },
-                      { id: 'short', label: '<30s' },
-                      { id: 'medium', label: '30-55s' },
-                      { id: 'long', label: '60-90s' },
+                      { id: 'fast', label: 'Fast (~2 min)' },
+                      { id: 'deep', label: 'Deep (Smarter)' },
                     ] as const
-                  ).map((opt) => (
+                  ).map((m) => (
                     <button
-                      key={opt.id}
+                      key={m.id}
                       type="button"
-                      onClick={() => setLengthPreference(opt.id)}
+                      onClick={() => setAnalysisMode(m.id)}
                       className={`px-2.5 py-1 text-xs font-medium rounded-md whitespace-nowrap shrink-0 transition-colors ${
-                        lengthPreference === opt.id
+                        analysisMode === m.id
                           ? 'bg-[#1D212B] text-[#B8FF3B]'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      {opt.label}
+                      {m.label}
                     </button>
                   ))}
                 </div>
@@ -257,6 +340,176 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
             </div>
           </div>
 
+          {/* NeonClipping Format Bar: Layout, Facecam Corner, Clips, Min/Max, Captions */}
+          <div className="mb-5 rounded-xl border border-white/10 bg-[#090A0D] p-4 space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-3">
+              {/* Layout */}
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
+                  Layout (9:16 Vertical)
+                </label>
+                <select
+                  value={reframeMode}
+                  onChange={(e) => setReframeMode(e.target.value as ReframeMode)}
+                  className="w-full rounded-lg border border-white/10 bg-[#12141A] px-3 py-2 text-xs text-white focus:border-[#B8FF3B] focus:outline-none"
+                >
+                  {LAYOUT_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Caption Style */}
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
+                  Caption Style
+                </label>
+                <select
+                  value={captionTheme.styleId}
+                  onChange={(e) => {
+                    const nextId = e.target.value as CaptionStyleId;
+                    const preset = CAPTION_STYLE_PRESETS.find((p) => p.id === nextId);
+                    onUpdateCaptionTheme({
+                      ...captionTheme,
+                      styleId: nextId,
+                      accentColor: preset?.defaultAccent || captionTheme.accentColor,
+                    });
+                  }}
+                  className="w-full rounded-lg border border-white/10 bg-[#12141A] px-3 py-2 text-xs text-white focus:border-[#B8FF3B] focus:outline-none"
+                >
+                  {CAPTION_STYLE_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Caption Language */}
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
+                  Caption Language
+                </label>
+                <select
+                  value={captionTheme.language || 'auto'}
+                  onChange={(e) =>
+                    onUpdateCaptionTheme({
+                      ...captionTheme,
+                      language: e.target.value as CaptionLanguage,
+                    })
+                  }
+                  className="w-full rounded-lg border border-white/10 bg-[#12141A] px-3 py-2 text-xs text-white focus:border-[#B8FF3B] focus:outline-none"
+                >
+                  {CAPTION_LANGUAGE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Clip Count */}
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
+                  Clips to Make (1–12)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={12}
+                  value={clipCount}
+                  onChange={(e) =>
+                    setClipCount(Math.min(12, Math.max(1, Number(e.target.value) || 4)))
+                  }
+                  className="w-full rounded-lg border border-white/10 bg-[#12141A] px-3 py-2 text-xs font-mono-tabular text-white focus:border-[#B8FF3B] focus:outline-none"
+                />
+              </div>
+
+              {/* Min / Max Length */}
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1.5">
+                  Min / Max Length (sec)
+                </label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="number"
+                    min={10}
+                    max={55}
+                    value={minLenSec}
+                    onChange={(e) =>
+                      setMinLenSec(Math.min(maxLenSec - 5, Math.max(10, Number(e.target.value) || 15)))
+                    }
+                    aria-label="Minimum clip length in seconds"
+                    className="w-full rounded-lg border border-white/10 bg-[#12141A] px-2.5 py-2 text-xs font-mono-tabular text-white focus:border-[#B8FF3B] focus:outline-none"
+                  />
+                  <input
+                    type="number"
+                    min={15}
+                    max={75}
+                    value={maxLenSec}
+                    onChange={(e) =>
+                      setMaxLenSec(Math.min(75, Math.max(minLenSec + 5, Number(e.target.value) || 54)))
+                    }
+                    aria-label="Maximum clip length in seconds"
+                    className="w-full rounded-lg border border-white/10 bg-[#12141A] px-2.5 py-2 text-xs font-mono-tabular text-white focus:border-[#B8FF3B] focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Facecam Position Presets + Quick Length Presets */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
+              {reframeMode === 'face-gameplay' && aspectRatio === '9:16' ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-400 mr-1">Facecam Position:</span>
+                  {FACECAM_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => setFacecamPosition(preset.id)}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        facecamPosition === preset.id
+                          ? 'border-[#FF3E9D]/80 bg-[#FF3E9D]/15 text-[#FF3E9D]'
+                          : 'border-white/10 bg-[#12141A] text-slate-300 hover:border-white/25'
+                      }`}
+                    >
+                      {preset.shortLabel}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span className="text-[11px] text-slate-500">
+                  Tip: Choose <strong className="text-slate-300">Face + Gameplay</strong> in 9:16 to stack webcam on top + gameplay below (or draw custom boxes in the Editor).
+                </span>
+              )}
+
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    { id: 'auto', label: 'Auto (20–54s)' },
+                    { id: 'short', label: '15–30s' },
+                    { id: 'medium', label: '28–54s' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => applyLengthPreset(opt.id)}
+                    className={`px-2 py-1 text-[10px] font-medium rounded-md transition-colors ${
+                      lengthPreference === opt.id
+                        ? 'bg-[#1D212B] text-[#B8FF3B]'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
           {/* Topic / Keyword Focus */}
           <div className="mb-5">
             <label htmlFor="topic-focus" className="block text-xs font-medium text-slate-300 mb-1.5">
@@ -267,7 +520,7 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
               type="text"
               value={topicFocus}
               onChange={(e) => setTopicFocus(e.target.value)}
-              placeholder="e.g. pricing strategy, retention hooks, engineering culture"
+              placeholder="e.g. 1v4 clutch, rage moment, heist twist, funny fail"
               className="w-full rounded-lg border border-white/10 bg-[#090A0D] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-[#B8FF3B] focus:outline-none"
             />
           </div>
@@ -296,7 +549,7 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
                 {processingStep || 'Analyzing media and scoring viral hooks...'}
               </p>
               <p className="text-xs text-slate-400">
-                Extracting speech timing, ranking retention hooks, and generating word-synced captions.
+                Extracting speech timing, Hinglish/English captions, acoustic hype spikes, and ranked viral clips.
               </p>
             </div>
           ) : (
@@ -322,7 +575,7 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
                     Drop an MP4, WebM, MOV, or podcast audio file
                   </p>
                   <p className="text-xs text-slate-400 max-w-md mb-5">
-                    Audio is compressed cleanly in your browser before transcription. You keep full local video playback for 9:16 reframing and `.webm` export.
+                    Supports Facecam + Gameplay vertical splitting, custom crop boxes, inline Hinglish/Hindi/English word editing, and 100% synced `.mp4` Shorts export.
                   </p>
                   <input
                     ref={fileInputRef}
@@ -349,7 +602,7 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
                       type="url"
                       value={videoUrl}
                       onChange={(e) => setVideoUrl(e.target.value)}
-                      placeholder="https://www.youtube.com/watch?v=..."
+                      placeholder="https://www.youtube.com/watch?v=... or any video link"
                       className="flex-1 rounded-lg border border-white/10 bg-[#090A0D] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-[#B8FF3B] focus:outline-none"
                     />
                     <button
@@ -358,49 +611,72 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
                       disabled={fetchingUrl || !videoUrl.trim()}
                       className="rounded-lg border border-white/15 bg-[#1A1D26] px-4 py-2.5 text-xs font-medium text-white hover:bg-[#232734] disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
-                      {fetchingUrl ? 'Checking Link...' : 'Load Video Info'}
+                      {fetchingUrl ? 'Extracting Info & Captions...' : 'Load Video & Captions'}
                     </button>
                   </div>
 
                   {urlInfo && (
-                    <div className="flex items-center gap-4 rounded-lg border border-white/10 bg-[#090A0D] p-3">
-                      {urlInfo.thumbnailUrl && !brokenImages[urlInfo.thumbnailUrl] ? (
-                        <img
-                          src={urlInfo.thumbnailUrl}
-                          alt={urlInfo.title}
-                          referrerPolicy="no-referrer"
-                          onError={() =>
-                            setBrokenImages((prev) => ({
-                              ...prev,
-                              [urlInfo.thumbnailUrl]: true,
-                            }))
-                          }
-                          className="h-14 w-24 rounded object-cover shrink-0"
-                        />
-                      ) : (
-                        <div className="flex h-14 w-24 items-center justify-center rounded bg-[#1A1D26] text-slate-500 shrink-0">
-                          <Film className="h-5 w-5" />
+                    <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-white/10 bg-[#090A0D] p-3">
+                      <div className="flex items-center gap-4 min-w-0">
+                        {urlInfo.thumbnailUrl && !brokenImages[urlInfo.thumbnailUrl] ? (
+                          <img
+                            src={urlInfo.thumbnailUrl}
+                            alt={urlInfo.title}
+                            referrerPolicy="no-referrer"
+                            onError={() =>
+                              setBrokenImages((prev) => ({
+                                ...prev,
+                                [urlInfo.thumbnailUrl]: true,
+                              }))
+                            }
+                            className="h-14 w-24 rounded object-cover shrink-0"
+                          />
+                        ) : (
+                          <div className="flex h-14 w-24 items-center justify-center rounded bg-[#1A1D26] text-slate-500 shrink-0">
+                            <Film className="h-5 w-5" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-white">{urlInfo.title}</p>
+                          <p className="text-xs text-slate-400">
+                            {urlInfo.author} · {urlInfo.provider}
+                            {urlInfo.durationSec ? ` · ${formatDurationCompact(urlInfo.durationSec)}` : ''}
+                          </p>
+                          {urlInfo.autoTranscript ? (
+                            <p className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-[#B8FF3B]">
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              Auto-extracted timed captions ({urlInfo.captionTrackLang || 'auto'}) — ready for 1-click Make Clips!
+                            </p>
+                          ) : (
+                            <p className="mt-1 text-[11px] text-amber-300">
+                              No public caption track found — paste transcript below or record full video in Auto-Capture.
+                            </p>
+                          )}
                         </div>
-                      )}
-                      <div className="min-w-0">
-                        <p className="truncate text-sm font-semibold text-white">{urlInfo.title}</p>
-                        <p className="text-xs text-slate-400">
-                          {urlInfo.author} · {urlInfo.provider}
-                        </p>
                       </div>
+                      {onSwitchToAutoCapture && (
+                        <button
+                          type="button"
+                          onClick={onSwitchToAutoCapture}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-[#12141A] px-3 py-1.5 text-[11px] font-medium text-slate-200 hover:border-[#B8FF3B]/60 hover:text-[#B8FF3B] shrink-0"
+                        >
+                          <Radio className="h-3 w-3" />
+                          Record Video & Auto-Upload YT
+                        </button>
+                      )}
                     </div>
                   )}
 
                   <div>
                     <label htmlFor="url-transcript" className="block text-xs font-medium text-slate-300 mb-1.5">
-                      Paste Transcript or Episode Notes (required for clip extraction)
+                      Timestamped Transcript (auto-filled for YouTube videos with captions, or paste manually)
                     </label>
                     <textarea
                       id="url-transcript"
                       rows={5}
                       value={urlTranscript}
                       onChange={(e) => setUrlTranscript(e.target.value)}
-                      placeholder="Paste the YouTube transcript or spoken script here so FrameCut can segment hooks, score virality, and generate studio voiceover previews..."
+                      placeholder="Click 'Load Video & Captions' above to auto-fill YouTube captions, or paste any transcript here..."
                       className="w-full rounded-lg border border-white/10 bg-[#090A0D] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-[#B8FF3B] focus:outline-none"
                     />
                   </div>
@@ -411,7 +687,7 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
                       disabled={urlTranscript.trim().length < 40}
                       className="inline-flex items-center gap-2 rounded-lg bg-[#B8FF3B] px-5 py-2.5 text-xs font-semibold text-[#090A0D] hover:bg-[#c8ff63] disabled:opacity-40 whitespace-nowrap shrink-0"
                     >
-                      Generate Viral Clips
+                      Make Clips
                       <ArrowRight className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -429,7 +705,7 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
                       type="text"
                       value={scriptTitle}
                       onChange={(e) => setScriptTitle(e.target.value)}
-                      placeholder="e.g. Q4 Product Strategy Interview"
+                      placeholder="e.g. GTA RP Heist Highlight or Podcast Ep. 12"
                       className="w-full rounded-lg border border-white/10 bg-[#090A0D] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-[#B8FF3B] focus:outline-none"
                     />
                   </div>
@@ -452,7 +728,7 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
                       disabled={scriptText.trim().length < 40}
                       className="inline-flex items-center gap-2 rounded-lg bg-[#B8FF3B] px-5 py-2.5 text-xs font-semibold text-[#090A0D] hover:bg-[#c8ff63] disabled:opacity-40 whitespace-nowrap shrink-0"
                     >
-                      Extract & Score Clips
+                      Make Clips
                       <ArrowRight className="h-3.5 w-3.5" />
                     </button>
                   </div>
@@ -471,7 +747,7 @@ export const IngestionView: React.FC<IngestionViewProps> = ({
               Studio Projects
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Open a project to inspect virality breakdowns, edit word-synced captions, synthesize AI studio voice, or export vertical video.
+              Open a project to inspect virality breakdowns, draw custom Facecam/Gameplay boxes, edit words inline, or export 9:16 `.mp4` Shorts.
             </p>
           </div>
           <span className="font-mono-tabular text-xs text-slate-400">

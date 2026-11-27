@@ -21,7 +21,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 }) => {
   const navItems: { id: StudioView; label: string; disabled?: boolean }[] = [
     { id: 'studio', label: 'Studio' },
-    { id: 'live', label: isLiveMonitoring ? 'Live (Active)' : 'Live Monitor' },
+    { id: 'live', label: isLiveMonitoring ? 'Capturing (Active)' : 'Auto-Capture' },
     { id: 'editor', label: 'Clip Editor', disabled: !hasActiveProject },
     { id: 'templates', label: 'Templates' },
     { id: 'exports', label: exportCount > 0 ? `Exports (${exportCount})` : 'Exports' },
