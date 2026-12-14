@@ -49,6 +49,18 @@ let resolvedCustomClientId: string | null =
 let customClientIdLoaded = Boolean(resolvedCustomClientId);
 let gisScriptPromise: Promise<void> | null = null;
 const tokenExpiredListeners = new Set<() => void>();
+const tokenRenewedListeners = new Set<(info: { expiresInSec: number; email: string | null }) => void>();
+let inFlightSilentRefresh: Promise<SilentRefreshResult> | null = null;
+
+export interface SilentRefreshResult {
+  ok: boolean;
+  accessToken?: string;
+  expiresInSec?: number;
+  email?: string | null;
+  popupBlocked?: boolean;
+  interactionRequired?: boolean;
+  reason?: string;
+}
 
 function loadGisScript(): Promise<void> {
   if (typeof window === 'undefined') return Promise.resolve();
@@ -98,6 +110,13 @@ async function resolveCustomYouTubeClientId(): Promise<string | null> {
   return resolvedCustomClientId;
 }
 
+async function resolveGisClientIdForSilentRenew(): Promise<string | null> {
+  const customCid = await resolveCustomYouTubeClientId();
+  if (customCid) return customCid;
+  const fallbackCid = String((firebaseConfig as any)?.oAuthClientId || '').trim();
+  return fallbackCid || null;
+}
+
 export function getActiveYouTubeOAuthClientId(): string | null {
   return resolvedCustomClientId;
 }
@@ -112,10 +131,29 @@ function notifyTokenExpired() {
   }
 }
 
+function notifyTokenRenewed(expiresInSec: number, email: string | null) {
+  for (const cb of tokenRenewedListeners) {
+    try {
+      cb({ expiresInSec, email });
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
 export function onYouTubeTokenExpired(cb: () => void): () => void {
   tokenExpiredListeners.add(cb);
   return () => {
     tokenExpiredListeners.delete(cb);
+  };
+}
+
+export function onYouTubeTokenRenewed(
+  cb: (info: { expiresInSec: number; email: string | null }) => void
+): () => void {
+  tokenRenewedListeners.add(cb);
+  return () => {
+    tokenRenewedListeners.delete(cb);
   };
 }
 
@@ -161,9 +199,8 @@ export function initYouTubeAuth(
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthCleared?: () => void
 ) {
-  // Eagerly check if a custom Google Cloud Console project OAuth Client ID is configured
-  // and preload GIS so "Sign in with Google" opens synchronously without popup blockers.
-  void resolveCustomYouTubeClientId().then((cid) => {
+  // Eagerly preload GIS so both sign-in and hands-free silent token renewal work without latency.
+  void resolveGisClientIdForSilentRenew().then((cid) => {
     if (cid) {
       void loadGisScript().catch(() => {});
     }
@@ -396,9 +433,219 @@ export async function signInWithYouTube(): Promise<{
 }
 
 /**
- * Refreshes the 1-hour YouTube OAuth access token via Google popup.
- * Always forces fresh consent so Google issues a brand-new 3600s token with
- * youtube.upload + youtube.force-ssl scopes (never returning an expired cached token).
+ * Attempts a zero-click, hands-free Google OAuth access token renewal using
+ * Google Identity Services (`prompt: ''` + signed-in user email hint).
+ * When the browser allows popups for this origin, Google silently mints a fresh
+ * 60-minute YouTube upload token automatically so multi-hour streams keep uploading
+ * indefinitely until the broadcast ends.
+ */
+export async function trySilentRefreshYouTubeToken(options?: {
+  timeoutMs?: number;
+}): Promise<SilentRefreshResult> {
+  if (inFlightSilentRefresh) {
+    return inFlightSilentRefresh;
+  }
+
+  const timeoutMs = Math.max(4000, options?.timeoutMs ?? 12_000);
+
+  inFlightSilentRefresh = (async (): Promise<SilentRefreshResult> => {
+    try {
+      const clientId = await resolveGisClientIdForSilentRenew();
+      if (!clientId) {
+        return {
+          ok: false,
+          interactionRequired: true,
+          reason: 'No Google OAuth client ID available for silent renewal.',
+        };
+      }
+
+      await loadGisScript();
+      const oauth2 = (window as any)?.google?.accounts?.oauth2;
+      if (!oauth2?.initTokenClient) {
+        return {
+          ok: false,
+          reason: 'Google Identity Services is not loaded yet.',
+        };
+      }
+
+      const loginHint = cachedUserEmail || auth.currentUser?.email || undefined;
+
+      const tokenResult = await new Promise<
+        | { ok: true; access_token: string; expires_in: number }
+        | { ok: false; popupBlocked?: boolean; interactionRequired?: boolean; reason: string }
+      >((resolve) => {
+        let settled = false;
+        const finish = (
+          res:
+            | { ok: true; access_token: string; expires_in: number }
+            | { ok: false; popupBlocked?: boolean; interactionRequired?: boolean; reason: string }
+        ) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(res);
+        };
+
+        const timer = window.setTimeout(() => {
+          finish({
+            ok: false,
+            interactionRequired: true,
+            reason: 'Silent token renewal timed out waiting for Google.',
+          });
+        }, timeoutMs);
+
+        try {
+          const client = oauth2.initTokenClient({
+            client_id: clientId,
+            scope: [
+              ...YOUTUBE_SCOPES,
+              'https://www.googleapis.com/auth/userinfo.email',
+            ].join(' '),
+            include_granted_scopes: true,
+            hint: loginHint,
+            callback: (resp: any) => {
+              if (resp?.error) {
+                const errCode = String(resp.error);
+                finish({
+                  ok: false,
+                  interactionRequired:
+                    errCode === 'interaction_required' ||
+                    errCode === 'consent_required' ||
+                    errCode === 'login_required' ||
+                    errCode === 'access_denied',
+                  reason: resp.error_description || `Google silent renewal returned ${errCode}.`,
+                });
+                return;
+              }
+              if (!resp?.access_token) {
+                finish({
+                  ok: false,
+                  interactionRequired: true,
+                  reason: 'Google did not return an access token during silent renewal.',
+                });
+                return;
+              }
+              finish({
+                ok: true,
+                access_token: String(resp.access_token),
+                expires_in: Number(resp.expires_in || 3600),
+              });
+            },
+            error_callback: (err: any) => {
+              const type = String(err?.type || '');
+              if (type === 'popup_failed_to_open') {
+                finish({
+                  ok: false,
+                  popupBlocked: true,
+                  reason:
+                    'Browser blocked background auto-renewal popup. Allow popups for this site once for hands-free infinite sessions.',
+                });
+              } else if (type === 'popup_closed') {
+                finish({
+                  ok: false,
+                  interactionRequired: true,
+                  reason: 'Google renewal window closed before completing.',
+                });
+              } else {
+                finish({
+                  ok: false,
+                  reason: err?.message || 'Silent Google renewal failed.',
+                });
+              }
+            },
+          });
+
+          client.requestAccessToken({
+            prompt: '',
+            ...(loginHint ? { hint: loginHint } : {}),
+          });
+        } catch (syncErr: any) {
+          finish({
+            ok: false,
+            reason: syncErr?.message || 'Could not start silent Google renewal.',
+          });
+        }
+      });
+
+      if (!tokenResult.ok) {
+        return tokenResult;
+      }
+
+      const verified = await verifyTokenWithGoogle(tokenResult.access_token);
+      if (!verified.valid || !verified.hasUploadScope) {
+        return {
+          ok: false,
+          interactionRequired: true,
+          reason: 'Renewed token was missing YouTube upload permission — click Refresh once to re-grant.',
+        };
+      }
+
+      const safeLifetimeSec = Math.max(120, verified.expiresInSec - 90);
+      cachedAccessToken = tokenResult.access_token;
+      cachedTokenExpiresAt = Date.now() + safeLifetimeSec * 1000;
+      notifyTokenRenewed(safeLifetimeSec, loginHint || null);
+
+      return {
+        ok: true,
+        accessToken: tokenResult.access_token,
+        expiresInSec: safeLifetimeSec,
+        email: loginHint || null,
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        reason: err?.message || 'Silent token renewal failed.',
+      };
+    } finally {
+      inFlightSilentRefresh = null;
+    }
+  })();
+
+  return inFlightSilentRefresh;
+}
+
+/**
+ * Returns a valid YouTube access token, automatically attempting a silent renewal
+ * if the token is expired or within `minMinutesRemaining` minutes of expiring.
+ */
+export async function ensureFreshYouTubeToken(minMinutesRemaining = 6): Promise<{
+  token: string | null;
+  renewed: boolean;
+  popupBlocked?: boolean;
+  reason?: string;
+}> {
+  const existing = getYouTubeAccessToken();
+  const minsLeft = getYouTubeTokenMinutesRemaining();
+  if (existing && minsLeft > minMinutesRemaining) {
+    return { token: existing, renewed: false };
+  }
+
+  const silent = await trySilentRefreshYouTubeToken();
+  if (silent.ok && silent.accessToken) {
+    return { token: silent.accessToken, renewed: true };
+  }
+
+  // If the current token still has a few minutes left, let the upload proceed while warning
+  if (existing) {
+    return {
+      token: existing,
+      renewed: false,
+      popupBlocked: silent.popupBlocked,
+      reason: silent.reason,
+    };
+  }
+
+  return {
+    token: null,
+    renewed: false,
+    popupBlocked: silent.popupBlocked,
+    reason: silent.reason,
+  };
+}
+
+/**
+ * Refreshes the YouTube OAuth access token via Google popup.
+ * Uses `forceConsent` when scopes must be re-approved; otherwise lets Google auto-approve quickly.
  */
 export async function refreshYouTubeToken(forceConsent = true): Promise<{
   user: User;

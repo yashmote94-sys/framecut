@@ -1,8 +1,23 @@
+# Dependencies
 node_modules/
+
+# Build outputs
 build/
 dist/
 coverage/
-.DS_Store
-*.log
-.env*
+*.tsbuildinfo
+
+# Local environment & secrets
+.env
+.env.*
 !.env.example
+
+# Private chat attachments / local screenshots
+public/assets/aistudio/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

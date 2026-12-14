@@ -16,10 +16,12 @@ import type { ExportedClipItem } from '../types/studio';
 import { formatDurationCompact, formatFileSize } from '../utils/timecode';
 import { buildYouTubeDescription, mergeVideoHashtags } from '../utils/hashtags';
 import {
+  ensureFreshYouTubeToken,
   getYouTubeAccessToken,
   isYouTubeAuthExpiredError,
   refreshYouTubeToken,
   signInWithYouTube,
+  trySilentRefreshYouTubeToken,
   uploadVideoToYouTubeDirect,
   uploadYouTubeThumbnailDirect,
 } from '../utils/youtubeAuth';
@@ -151,7 +153,11 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
     setUploadingId(item.id);
 
     try {
-      let token = options?.overrideToken || getYouTubeAccessToken();
+      let token = options?.overrideToken || null;
+      if (!token) {
+        const ensured = await ensureFreshYouTubeToken(5);
+        token = ensured.token;
+      }
       if (!token) {
         const authRes = await refreshYouTubeToken(true).catch(() => signInWithYouTube());
         token = authRes.accessToken;
@@ -225,8 +231,13 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
         data = await runUpload(token);
       } catch (firstErr: any) {
         if (isYouTubeAuthExpiredError(firstErr)) {
-          const refreshed = await refreshYouTubeToken(true);
-          data = await runUpload(refreshed.accessToken);
+          const silent = await trySilentRefreshYouTubeToken({ timeoutMs: 8000 });
+          if (silent.ok && silent.accessToken) {
+            data = await runUpload(silent.accessToken);
+          } else {
+            const refreshed = await refreshYouTubeToken(true);
+            data = await runUpload(refreshed.accessToken);
+          }
         } else {
           throw firstErr;
         }
@@ -281,7 +292,7 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
     setBatchUploading(true);
     setUploadError(null);
     try {
-      let token = getYouTubeAccessToken();
+      let token = (await ensureFreshYouTubeToken(5)).token;
       if (!token) {
         const authRes = await refreshYouTubeToken(true).catch(() => signInWithYouTube());
         token = authRes.accessToken;
@@ -290,7 +301,13 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
         if (stopBatchRef.current) break;
         const { item, shortNum } = batch[i];
         setBatchProgress(`Uploading Short #${shortNum} (${i + 1}/${batch.length})...`);
-        await executeYouTubeUpload(item, { overrideToken: token });
+        // Refresh silently between batch items if token nears expiry
+        const ensured = await ensureFreshYouTubeToken(5);
+        if (ensured.token) {
+          token = ensured.token;
+        }
+        await executeYouTubeUpload(item, { overrideToken: token || undefined });
+        token = getYouTubeAccessToken() || token;
       }
     } catch (err: any) {
       setUploadError(err?.message || 'Could not authenticate with YouTube for batch upload.');

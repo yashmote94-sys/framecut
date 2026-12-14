@@ -61,6 +61,7 @@ import {
   mergeVideoHashtags,
 } from '../utils/hashtags';
 import {
+  ensureFreshYouTubeToken,
   fetchOwnActiveYouTubeBroadcast,
   fetchYouTubeChannelDirect,
   getYouTubeAccessToken,
@@ -69,9 +70,11 @@ import {
   isYouTubeAuthExpiredError,
   isYouTubeTokenExpired,
   onYouTubeTokenExpired,
+  onYouTubeTokenRenewed,
   refreshYouTubeToken,
   signInWithYouTube,
   signOutYouTube,
+  trySilentRefreshYouTubeToken,
   uploadVideoToYouTubeDirect,
   uploadYouTubeThumbnailDirect,
 } from '../utils/youtubeAuth';
@@ -105,6 +108,11 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [ytError, setYtError] = useState<{ message: string; helpUrl?: string } | null>(null);
   const [ytSessionExpired, setYtSessionExpired] = useState(false);
   const [ytMinutesLeft, setYtMinutesLeft] = useState<number>(0);
+  const [ytAutoRenewEnabled, setYtAutoRenewEnabled] = useState(true);
+  const [ytAutoRenewing, setYtAutoRenewing] = useState(false);
+  const [ytAutoRenewCount, setYtAutoRenewCount] = useState(0);
+  const [ytAutoRenewPopupBlocked, setYtAutoRenewPopupBlocked] = useState(false);
+  const [ytAutoRenewNote, setYtAutoRenewNote] = useState<string | null>(null);
   const [retryingAllFailed, setRetryingAllFailed] = useState(false);
   const [backendAuthExpired, setBackendAuthExpired] = useState(false);
   const [failedChunkCount, setFailedChunkCount] = useState(0);
@@ -193,6 +201,11 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     new Map()
   );
   const autoUploadYtRef = useRef(autoUploadYouTube);
+  const ytAutoRenewEnabledRef = useRef(ytAutoRenewEnabled);
+  const ytAutoRenewPopupBlockedRef = useRef(ytAutoRenewPopupBlocked);
+  const lastSilentRenewAttemptAtRef = useRef(0);
+  const lastGestureRenewAtRef = useRef(0);
+  const retryingAllFailedRef = useRef(false);
   const maxShortsToUploadRef = useRef<number | null>(maxShortsToUpload);
   const stopRecordingAtUploadLimitRef = useRef(stopRecordingAtUploadLimit);
   const liveClipsRef = useRef<LiveClipResult[]>(liveClips);
@@ -226,6 +239,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
   useEffect(() => {
     autoUploadYtRef.current = autoUploadYouTube;
+    ytAutoRenewEnabledRef.current = ytAutoRenewEnabled;
+    ytAutoRenewPopupBlockedRef.current = ytAutoRenewPopupBlocked;
     maxShortsToUploadRef.current = maxShortsToUpload;
     stopRecordingAtUploadLimitRef.current = stopRecordingAtUploadLimit;
     liveClipsRef.current = liveClips;
@@ -253,6 +268,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     topicKeywordsRef.current = topicKeywords;
   }, [
     autoUploadYouTube,
+    ytAutoRenewEnabled,
+    ytAutoRenewPopupBlocked,
     maxShortsToUpload,
     stopRecordingAtUploadLimit,
     liveClips,
@@ -338,10 +355,17 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       setYtSessionExpired(true);
       setYtMinutesLeft(0);
     });
+    const unsubRenewed = onYouTubeTokenRenewed(() => {
+      setYtSessionExpired(false);
+      setYtAutoRenewPopupBlocked(false);
+      setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
+      setYtAutoRenewCount((c) => c + 1);
+    });
     void fetchLinkedTwitchChannel();
 
     const handlePopupMessage = (event: MessageEvent) => {
       if (
+        event.origin !== window.location.origin &&
         !event.origin.endsWith('.run.app') &&
         !event.origin.includes('localhost')
       ) {
@@ -357,26 +381,95 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     return () => {
       unsub();
       unsubExpired();
+      unsubRenewed();
       window.removeEventListener('message', handlePopupMessage);
     };
   }, []);
 
-  // Track Google OAuth 1-hour access token lifetime during long live monitoring sessions
+  // Infinite-duration YouTube session keep-alive:
+  // Automatically renews the 60-minute Google upload token silently ~10 minutes BEFORE expiry
+  // so multi-hour streams keep auto-uploading Shorts continuously until the broadcast ends.
   useEffect(() => {
     if (!ytChannel) {
       setYtMinutesLeft(0);
       return;
     }
-    const updateTimer = () => {
+
+    const runProactiveRenewal = async (forceNow = false) => {
       const mins = getYouTubeTokenMinutesRemaining();
       setYtMinutesLeft(mins);
-      if (isYouTubeTokenExpired()) {
+      const expired = isYouTubeTokenExpired();
+      if (expired) {
         setYtSessionExpired(true);
       }
+
+      if (!ytAutoRenewEnabledRef.current) return;
+      if (!forceNow && !expired && mins > 10) return;
+
+      const now = Date.now();
+      if (!forceNow && now - lastSilentRenewAttemptAtRef.current < 90_000) return;
+      lastSilentRenewAttemptAtRef.current = now;
+
+      setYtAutoRenewing(true);
+      try {
+        const res = await trySilentRefreshYouTubeToken({ timeoutMs: 12_000 });
+        if (res.ok && res.accessToken) {
+          setYtSessionExpired(false);
+          setYtAutoRenewPopupBlocked(false);
+          setYtAutoRenewNote('Auto-renewed silently for another 60 minutes');
+          setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
+          pushEvent(
+            'monitor',
+            'YouTube session auto-renewed silently (+60m) — continuous Shorts uploads active.'
+          );
+          const queuedFailed = liveClipsRef.current.filter(
+            (c) => c.status === 'upload-error' && !c.uploadUrl
+          );
+          if (queuedFailed.length > 0 && autoUploadYtRef.current) {
+            pushEvent(
+              'upload',
+              `Session renewed — automatically resuming ${queuedFailed.length} queued Short(s)...`
+            );
+            void handleRetryAllFailedUploads(res.accessToken);
+          }
+        } else if (res.popupBlocked) {
+          setYtAutoRenewPopupBlocked(true);
+          setYtAutoRenewNote(
+            'Browser blocked background auto-renew popup — allow popups for this site once for hands-free infinite sessions.'
+          );
+        }
+      } finally {
+        setYtAutoRenewing(false);
+      }
     };
-    updateTimer();
-    const id = window.setInterval(updateTimer, 30_000);
-    return () => window.clearInterval(id);
+
+    void runProactiveRenewal(false);
+    const id = window.setInterval(() => {
+      void runProactiveRenewal(false);
+    }, 20_000);
+
+    // If background renewal was blocked while idle, the first click/tap on the page
+    // (outside interactive buttons like Disconnect/Refresh) triggers silent renewal
+    // and auto-uploads all queued Shorts!
+    const handleGestureRenew = (evt: PointerEvent) => {
+      if (!ytAutoRenewEnabledRef.current || !ytAutoRenewPopupBlockedRef.current) return;
+      const target = evt.target as HTMLElement | null;
+      if (target?.closest('button, a, input, select, textarea')) return;
+      const now = Date.now();
+      if (now - lastGestureRenewAtRef.current < 30_000) return;
+      const mins = getYouTubeTokenMinutesRemaining();
+      if (isYouTubeTokenExpired() || mins <= 10) {
+        lastGestureRenewAtRef.current = now;
+        lastSilentRenewAttemptAtRef.current = 0;
+        void runProactiveRenewal(true);
+      }
+    };
+    window.addEventListener('pointerdown', handleGestureRenew, { passive: true });
+
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('pointerdown', handleGestureRenew);
+    };
   }, [ytChannel]);
 
   // WebSocket live monitor channel with auto-reconnect & heartbeat
@@ -566,13 +659,19 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const handleConnectYouTube = async () => {
     setChannelError(null);
     setYtError(null);
+    setYtAutoRenewPopupBlocked(false);
+    setYtAutoRenewNote(null);
     setYtConnecting(true);
     try {
       const { user, accessToken } = await signInWithYouTube();
       await fetchLinkedYouTubeChannel(accessToken, user.email || undefined);
       setYtSessionExpired(false);
+      setYtAutoRenewCount(0);
       setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
-      pushEvent('monitor', 'YouTube channel connected (1-hour upload session active).');
+      pushEvent(
+        'monitor',
+        'YouTube channel connected — Infinite Stream Auto-Renew active (silently refreshes every ~50m).'
+      );
     } catch (err: any) {
       const message = err?.message || 'Google sign-in failed.';
       setYtError({ message, helpUrl: err?.helpUrl });
@@ -583,16 +682,66 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     }
   };
 
-  const handleRefreshYouTubeSession = async (retryFailedAfter = false) => {
+  const handleTestSilentAutoRenew = async () => {
+    setChannelError(null);
+    setYtAutoRenewing(true);
+    setYtAutoRenewNote('Testing hands-free silent renewal...');
+    try {
+      const res = await trySilentRefreshYouTubeToken({ timeoutMs: 12_000 });
+      if (res.ok && res.accessToken) {
+        setYtSessionExpired(false);
+        setYtAutoRenewPopupBlocked(false);
+        setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
+        setYtAutoRenewNote('Hands-free auto-renew verified! Token refreshed for a full 60 minutes.');
+        pushEvent(
+          'monitor',
+          'Verified hands-free YouTube auto-renewal (+60m). Multi-hour streams will keep uploading automatically.'
+        );
+        const queuedFailed = liveClipsRef.current.filter(
+          (c) => c.status === 'upload-error' && !c.uploadUrl
+        );
+        if (queuedFailed.length > 0) {
+          void handleRetryAllFailedUploads(res.accessToken);
+        }
+      } else if (res.popupBlocked) {
+        setYtAutoRenewPopupBlocked(true);
+        setYtAutoRenewNote(
+          'Popup blocked — click the popup icon in your browser address bar to "Always allow popups" for hands-free infinite sessions.'
+        );
+      } else {
+        setYtAutoRenewNote(
+          res.reason || 'Google asked for quick verification — click Refresh Session once.'
+        );
+      }
+    } finally {
+      setYtAutoRenewing(false);
+    }
+  };
+
+  const handleRefreshYouTubeSession = async (retryFailedAfter = true) => {
     setChannelError(null);
     setYtError(null);
     setYtConnecting(true);
     try {
-      const { user, accessToken } = await refreshYouTubeToken(true);
-      await fetchLinkedYouTubeChannel(accessToken, user.email || undefined);
+      // Try fast silent renewal first; fall back to interactive consent only if Google requires it
+      let accessToken: string | undefined;
+      let userEmail: string | undefined = ytChannel?.userEmail;
+      const silent = await trySilentRefreshYouTubeToken({ timeoutMs: 8000 });
+      if (silent.ok && silent.accessToken) {
+        accessToken = silent.accessToken;
+        userEmail = silent.email || userEmail;
+      } else {
+        const refreshed = await refreshYouTubeToken(true);
+        accessToken = refreshed.accessToken;
+        userEmail = refreshed.user.email || userEmail;
+      }
+
+      await fetchLinkedYouTubeChannel(accessToken, userEmail);
       setYtSessionExpired(false);
+      setYtAutoRenewPopupBlocked(false);
+      setYtAutoRenewNote('Session refreshed (+60m) · Infinite Auto-Renew active');
       setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
-      pushEvent('monitor', 'YouTube upload session verified & refreshed for another 60 minutes.');
+      pushEvent('monitor', 'YouTube upload session refreshed for another 60 minutes.');
       if (retryFailedAfter) {
         await handleRetryAllFailedUploads(accessToken);
       }
@@ -610,6 +759,9 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     setYtChannel(null);
     setYtError(null);
     setYtSessionExpired(false);
+    setYtAutoRenewPopupBlocked(false);
+    setYtAutoRenewNote(null);
+    setYtAutoRenewCount(0);
     setYtMinutesLeft(0);
     setAutoUploadYouTube(false);
   };
@@ -732,14 +884,31 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     const allowReauth = Boolean(options?.allowInteractiveReauth);
     let token = options?.overrideToken || getYouTubeAccessToken();
 
+    // Proactively renew token silently right before upload if expired or nearing expiry (<= 5 min)
+    if (!options?.overrideToken && (!token || getYouTubeTokenMinutesRemaining() <= 5)) {
+      const ensured = await ensureFreshYouTubeToken(5);
+      if (ensured.token) {
+        token = ensured.token;
+        if (ensured.renewed) {
+          setYtSessionExpired(false);
+          setYtAutoRenewPopupBlocked(false);
+          setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
+          pushEvent('monitor', 'Silently auto-renewed YouTube upload token (+60m) before uploading.');
+        }
+      } else if (ensured.popupBlocked) {
+        setYtAutoRenewPopupBlocked(true);
+      }
+    }
+
     if (!token) {
       if (allowReauth) {
         try {
-          pushEvent('monitor', 'Refreshing 1-hour Google/YouTube login session...');
+          pushEvent('monitor', 'Refreshing Google/YouTube upload session...');
           const refreshed = await refreshYouTubeToken(true);
           token = refreshed.accessToken;
           await fetchLinkedYouTubeChannel(refreshed.accessToken, refreshed.user.email || undefined);
           setYtSessionExpired(false);
+          setYtAutoRenewPopupBlocked(false);
           setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
         } catch (authErr: any) {
           setYtSessionExpired(true);
@@ -766,8 +935,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               ? {
                   ...c,
                   status: 'upload-error',
-                  errorMessage: ytChannel
-                    ? 'Your 1-hour YouTube login session expired. Click "Refresh Session" above or click "Upload YT" to reconnect & publish.'
+                  errorMessage: ytChannelRef.current
+                    ? 'Queued — browser blocked silent auto-renew. Allow popups for this site or click anywhere / Refresh Session to auto-upload immediately.'
                     : 'YouTube channel not linked. Click "Sign in with Google" above first.',
                 }
               : c
@@ -775,8 +944,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         );
         pushEvent(
           'error',
-          ytChannel
-            ? '1-hour YouTube login session expired — click "Refresh Session" above to resume uploading.'
+          ytChannelRef.current
+            ? 'Background auto-renew was blocked by browser popup blocker — Short safely queued. Allow popups for this site or click Refresh Session to resume.'
             : 'YouTube channel not linked.'
         );
         return false;
@@ -960,13 +1129,28 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       try {
         uploaded = await runUpload(token);
       } catch (firstErr: any) {
-        if (isYouTubeAuthExpiredError(firstErr) && allowReauth) {
-          pushEvent('monitor', 'YouTube session expired — refreshing Google token and retrying...');
-          const refreshed = await refreshYouTubeToken(true);
-          await fetchLinkedYouTubeChannel(refreshed.accessToken, refreshed.user.email || undefined);
-          setYtSessionExpired(false);
-          setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
-          uploaded = await runUpload(refreshed.accessToken);
+        if (isYouTubeAuthExpiredError(firstErr)) {
+          // Always try hands-free silent renewal first on 401 before failing or prompting!
+          const silent = await trySilentRefreshYouTubeToken({ timeoutMs: 10_000 });
+          if (silent.ok && silent.accessToken) {
+            setYtSessionExpired(false);
+            setYtAutoRenewPopupBlocked(false);
+            setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
+            pushEvent('monitor', 'Auto-renewed YouTube token on 401 — retrying upload seamlessly...');
+            uploaded = await runUpload(silent.accessToken);
+          } else if (allowReauth) {
+            pushEvent('monitor', 'YouTube session expired — refreshing Google token and retrying...');
+            const refreshed = await refreshYouTubeToken(true);
+            await fetchLinkedYouTubeChannel(refreshed.accessToken, refreshed.user.email || undefined);
+            setYtSessionExpired(false);
+            setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
+            uploaded = await runUpload(refreshed.accessToken);
+          } else {
+            if (silent.popupBlocked) {
+              setYtAutoRenewPopupBlocked(true);
+            }
+            throw firstErr;
+          }
         } else {
           throw firstErr;
         }
@@ -1022,12 +1206,14 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   };
 
   const handleRetryAllFailedUploads = async (freshToken?: string) => {
-    const failed = liveClips.filter((c) => c.status === 'upload-error' && !c.uploadUrl);
+    if (retryingAllFailedRef.current) return;
+    const failed = liveClipsRef.current.filter((c) => c.status === 'upload-error' && !c.uploadUrl);
     if (failed.length === 0) return;
 
+    retryingAllFailedRef.current = true;
     setRetryingAllFailed(true);
     try {
-      let token = freshToken || getYouTubeAccessToken();
+      let token = freshToken || (await ensureFreshYouTubeToken(5)).token;
       if (!token) {
         const refreshed = await refreshYouTubeToken(true);
         token = refreshed.accessToken;
@@ -1037,20 +1223,26 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       }
       // Upload oldest-first so Part 1 publishes before Part 2
       for (const clipItem of [...failed].reverse()) {
+        const ensured = await ensureFreshYouTubeToken(5);
+        if (ensured.token) {
+          token = ensured.token;
+        }
         await executeYouTubeUpload(clipItem, {
           allowInteractiveReauth: false,
-          overrideToken: token,
+          overrideToken: token || undefined,
         });
+        token = getYouTubeAccessToken() || token;
       }
     } catch (err: any) {
       setChannelError(err?.message || 'Could not reconnect Google to retry failed uploads.');
     } finally {
+      retryingAllFailedRef.current = false;
       setRetryingAllFailed(false);
     }
   };
 
   const handleUploadShortsQueue = async (countOverride?: number | null) => {
-    const chronological = [...liveClips].reverse();
+    const chronological = [...liveClipsRef.current].reverse();
     const pendingWithNumbers = chronological
       .map((clip, i) => ({ clip, shortNumber: i + 1 }))
       .filter(
@@ -1059,7 +1251,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       );
     if (pendingWithNumbers.length === 0) return;
 
-    const alreadyUploadedCount = liveClips.filter((c) => c.status === 'uploaded').length;
+    const alreadyUploadedCount = liveClipsRef.current.filter((c) => c.status === 'uploaded').length;
     const effectiveLimit =
       countOverride !== undefined
         ? countOverride
@@ -1080,7 +1272,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     setUploadingQueue(true);
     setChannelError(null);
     try {
-      let token = getYouTubeAccessToken();
+      let token = (await ensureFreshYouTubeToken(5)).token;
       if (!token) {
         const refreshed = await refreshYouTubeToken(true).catch(() => signInWithYouTube());
         token = refreshed.accessToken;
@@ -1096,11 +1288,16 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         }
         const { clip: clipItem, shortNumber } = batch[i];
         setQueueUploadProgress(`Uploading Short #${shortNumber} (${i + 1}/${batch.length})...`);
+        const ensured = await ensureFreshYouTubeToken(5);
+        if (ensured.token) {
+          token = ensured.token;
+        }
         reservedAutoUploadsRef.current.add(clipItem.id);
         const ok = await executeYouTubeUpload(clipItem, {
           allowInteractiveReauth: true,
-          overrideToken: token,
+          overrideToken: token || undefined,
         });
+        token = getYouTubeAccessToken() || token;
         if (!ok) {
           reservedAutoUploadsRef.current.delete(clipItem.id);
         }
@@ -1118,7 +1315,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     if (!item.uploadVideoId) return;
     setUploadingThumbId(item.id);
     try {
-      let token = getYouTubeAccessToken();
+      let token = (await ensureFreshYouTubeToken(5)).token;
       if (!token) {
         const authRes = await signInWithYouTube();
         token = authRes.accessToken;
@@ -2567,7 +2764,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           <span className="inline-flex items-start gap-2.5">
             <AlertCircle className="h-4 w-4 text-amber-300 mt-0.5 shrink-0" />
             <span>
-              <strong>1-Hour YouTube Login Session Expired:</strong> Google expires browser upload tokens every 60 minutes during long streams. Your clips are safely saved below — refresh your session to resume uploading.
+              <strong>YouTube Auto-Renew Paused by Browser:</strong>{' '}
+              {ytAutoRenewPopupBlocked
+                ? 'Allow popups for this site in your browser address bar so the token auto-renews silently every 50 minutes for unlimited multi-hour streams. All clips are safely queued below.'
+                : 'Google requires a quick 1-click session refresh to resume continuous uploads. All clips are safely queued below.'}
             </span>
           </span>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -2579,17 +2779,17 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#B8FF3B] px-3.5 py-2 text-xs font-semibold text-[#090A0D] hover:bg-[#c8ff63] disabled:opacity-50"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${ytConnecting || retryingAllFailed ? 'animate-spin' : ''}`} />
-                Refresh Session & Retry All Failed ({liveClips.filter((c) => c.status === 'upload-error' && !c.uploadUrl).length})
+                Resume &amp; Upload Queued ({liveClips.filter((c) => c.status === 'upload-error' && !c.uploadUrl).length})
               </button>
             ) : (
               <button
                 type="button"
                 disabled={ytConnecting}
-                onClick={() => void handleRefreshYouTubeSession(false)}
+                onClick={() => void handleRefreshYouTubeSession(true)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#B8FF3B] px-3.5 py-2 text-xs font-semibold text-[#090A0D] hover:bg-[#c8ff63] disabled:opacity-50"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${ytConnecting ? 'animate-spin' : ''}`} />
-                Refresh YouTube Session
+                Resume Unlimited Session
               </button>
             )}
           </div>
@@ -2622,14 +2822,22 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                   {ytChannel ? (
                     ytSessionExpired ? (
                       <span className="text-amber-300 font-medium">
-                        Session expired (60m limit) · Click Refresh to resume uploads
+                        Auto-renew paused · Click Resume to continue uploading
                       </span>
-                    ) : ytMinutesLeft > 0 && ytMinutesLeft <= 10 ? (
-                      <span className="text-amber-300">
-                        Connected · ~{ytMinutesLeft}m left in session
+                    ) : ytAutoRenewing ? (
+                      <span className="text-[#B8FF3B] font-medium">
+                        Auto-renewing session silently...
                       </span>
                     ) : (
-                      `Connected · ${ytChannel.subscriberCount} subscribers${ytMinutesLeft > 0 ? ` · ~${ytMinutesLeft}m session` : ''}`
+                      `Connected · ${ytChannel.subscriberCount} subscribers${
+                        ytAutoRenewEnabled
+                          ? ` · ∞ Auto-Renew${ytAutoRenewCount > 0 ? ` (${ytAutoRenewCount}×)` : ''}${
+                              ytMinutesLeft > 0 ? ` · next in ${Math.max(1, ytMinutesLeft - 10)}m` : ''
+                            }`
+                          : ytMinutesLeft > 0
+                          ? ` · ~${ytMinutesLeft}m left`
+                          : ''
+                      }`
                     )
                   ) : (
                     'Link Google account to monitor broadcasts & upload Shorts'
@@ -2642,16 +2850,16 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  disabled={ytConnecting}
-                  onClick={() => void handleRefreshYouTubeSession(false)}
+                  disabled={ytConnecting || ytAutoRenewing}
+                  onClick={() => void handleRefreshYouTubeSession(true)}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold whitespace-nowrap transition-colors ${
-                    ytSessionExpired || (ytMinutesLeft > 0 && ytMinutesLeft <= 10)
+                    ytSessionExpired
                       ? 'bg-[#B8FF3B] text-[#090A0D] hover:bg-[#c8ff63]'
                       : 'border border-white/15 bg-[#191D26] text-slate-200 hover:border-white/30'
                   }`}
                 >
-                  <RefreshCw className={`h-3.5 w-3.5 ${ytConnecting ? 'animate-spin' : ''}`} />
-                  {ytSessionExpired ? 'Refresh Session' : 'Refresh 1h Token'}
+                  <RefreshCw className={`h-3.5 w-3.5 ${ytConnecting || ytAutoRenewing ? 'animate-spin' : ''}`} />
+                  {ytSessionExpired ? 'Resume Session' : 'Renew Now'}
                 </button>
                 <button
                   type="button"
@@ -2678,6 +2886,42 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               </button>
             )}
           </div>
+
+          {ytChannel && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-[#090A0D] px-3 py-2 text-[11px]">
+              <label className="flex items-center gap-2 text-slate-300 cursor-pointer flex-1 min-w-[200px]">
+                <input
+                  type="checkbox"
+                  checked={ytAutoRenewEnabled}
+                  onChange={(e) => setYtAutoRenewEnabled(e.target.checked)}
+                  className="accent-[#B8FF3B] h-3.5 w-3.5 shrink-0"
+                />
+                <span>
+                  <strong className="text-white">Infinite Stream Auto-Renew</strong>{' '}
+                  <span className="text-slate-400">
+                    (auto-refreshes token every ~50m until stream ends — allow popups for this site once for hands-free mode)
+                  </span>
+                </span>
+              </label>
+              <button
+                type="button"
+                disabled={ytAutoRenewing || ytConnecting}
+                onClick={() => void handleTestSilentAutoRenew()}
+                className="shrink-0 rounded-md border border-[#B8FF3B]/40 bg-[#B8FF3B]/10 px-2.5 py-1 text-[11px] font-medium text-[#B8FF3B] hover:bg-[#B8FF3B]/20 disabled:opacity-50"
+              >
+                {ytAutoRenewing ? 'Renewing...' : 'Test Auto-Renew'}
+              </button>
+              {ytAutoRenewNote && (
+                <p
+                  className={`w-full text-[11px] ${
+                    ytAutoRenewPopupBlocked ? 'text-amber-300' : 'text-[#B8FF3B]/90'
+                  }`}
+                >
+                  {ytAutoRenewNote}
+                </p>
+              )}
+            </div>
+          )}
 
           {ytError && !ytChannel && (
             <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200 space-y-1.5">
