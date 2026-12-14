@@ -1,4 +1,6 @@
 import React from 'react';
+import { Loader2, LogOut, Youtube } from 'lucide-react';
+import type { LinkedYouTubeChannel } from '../types/studio';
 
 export type StudioView = 'studio' | 'live' | 'editor' | 'templates' | 'exports';
 
@@ -9,6 +11,10 @@ interface TopBarProps {
   exportCount: number;
   hasActiveProject: boolean;
   isLiveMonitoring?: boolean;
+  ytChannel: LinkedYouTubeChannel | null;
+  ytConnecting: boolean;
+  onConnectYouTube: () => void;
+  onDisconnectYouTube: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -18,6 +24,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   exportCount,
   hasActiveProject,
   isLiveMonitoring,
+  ytChannel,
+  ytConnecting,
+  onConnectYouTube,
+  onDisconnectYouTube,
 }) => {
   const navItems: { id: StudioView; label: string; disabled?: boolean }[] = [
     { id: 'studio', label: 'Studio' },
@@ -28,9 +38,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   ];
 
   return (
-    <header className="sticky top-0 z-30 h-16 border-b border-white/10 bg-[#090A0D]/95 backdrop-blur-md">
-      <div className="mx-auto flex h-full max-w-[1520px] items-center justify-between gap-8 px-6">
-        {/* Zone 1: Single-element Brand Wordmark */}
+    <header className="sticky top-0 z-30 border-b border-white/10 bg-[#090A0D]/95 backdrop-blur-md">
+      <div className="mx-auto flex h-16 max-w-[1520px] items-center justify-between gap-4 px-6">
+        {/* Zone 1: Brand Wordmark */}
         <button
           type="button"
           onClick={() => onNavigate('studio')}
@@ -69,8 +79,51 @@ export const TopBar: React.FC<TopBarProps> = ({
           })}
         </nav>
 
-        {/* Zone 3: Single Primary Action */}
-        <div className="flex items-center shrink-0">
+        {/* Zone 3: Google / YouTube Account + Primary Action */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          {ytChannel ? (
+            <div className="flex items-center gap-2 rounded-lg border border-white/15 bg-[#12141A] pl-2 pr-1.5 py-1">
+              {ytChannel.thumbnailUrl ? (
+                <img
+                  src={ytChannel.thumbnailUrl}
+                  alt={ytChannel.title}
+                  className="h-6 w-6 rounded-full object-cover border border-white/15 shrink-0"
+                />
+              ) : (
+                <Youtube className="h-4 w-4 text-red-500 shrink-0" />
+              )}
+              <span
+                title={ytChannel.userEmail ? `${ytChannel.title} (${ytChannel.userEmail})` : ytChannel.title}
+                className="hidden sm:inline max-w-[130px] truncate text-xs font-medium text-white"
+              >
+                {ytChannel.title}
+              </span>
+              <button
+                type="button"
+                onClick={onDisconnectYouTube}
+                title="Sign out of Google / YouTube"
+                aria-label="Sign out of Google / YouTube"
+                className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white transition-colors"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={onConnectYouTube}
+              disabled={ytConnecting}
+              className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-[#12141A] px-3 py-2 text-xs font-medium text-white hover:border-[#B8FF3B]/50 hover:bg-[#171A22] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+            >
+              {ytConnecting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#B8FF3B]" />
+              ) : (
+                <Youtube className="h-3.5 w-3.5 text-red-500" />
+              )}
+              <span>{ytConnecting ? 'Signing in...' : 'Sign in with Google'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onNewProject}
@@ -80,6 +133,33 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Mobile navigation strip so public visitors on phones can switch views */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="flex md:hidden items-center gap-1 overflow-x-auto border-t border-white/5 px-4 py-1.5"
+      >
+        {navItems.map((item) => {
+          const isActive = activeView === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              disabled={item.disabled}
+              onClick={() => onNavigate(item.id)}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                item.disabled
+                  ? 'text-slate-600 cursor-not-allowed'
+                  : isActive
+                  ? 'bg-[#B8FF3B]/15 text-[#B8FF3B]'
+                  : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </nav>
     </header>
   );
 };

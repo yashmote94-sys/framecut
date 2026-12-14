@@ -16,7 +16,7 @@ import {
   detectGameFromText,
   inferStreamerFromInput,
   mergeVideoHashtags,
-} from './src/utils/hashtags';
+} from './src/utils/hashtags.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

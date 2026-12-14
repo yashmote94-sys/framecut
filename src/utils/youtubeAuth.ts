@@ -48,8 +48,10 @@ let resolvedCustomClientId: string | null =
   String((import.meta as any)?.env?.VITE_YOUTUBE_OAUTH_CLIENT_ID || '').trim() || null;
 let customClientIdLoaded = Boolean(resolvedCustomClientId);
 let gisScriptPromise: Promise<void> | null = null;
+let cachedYouTubeChannel: LinkedYouTubeChannel | null = null;
 const tokenExpiredListeners = new Set<() => void>();
 const tokenRenewedListeners = new Set<(info: { expiresInSec: number; email: string | null }) => void>();
+const channelChangedListeners = new Set<(channel: LinkedYouTubeChannel | null) => void>();
 let inFlightSilentRefresh: Promise<SilentRefreshResult> | null = null;
 
 export interface SilentRefreshResult {
@@ -154,6 +156,30 @@ export function onYouTubeTokenRenewed(
   tokenRenewedListeners.add(cb);
   return () => {
     tokenRenewedListeners.delete(cb);
+  };
+}
+
+export function getCachedYouTubeChannel(): LinkedYouTubeChannel | null {
+  return cachedYouTubeChannel;
+}
+
+export function setCachedYouTubeChannel(channel: LinkedYouTubeChannel | null): void {
+  cachedYouTubeChannel = channel;
+  for (const cb of channelChangedListeners) {
+    try {
+      cb(channel);
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function onYouTubeChannelChanged(
+  cb: (channel: LinkedYouTubeChannel | null) => void
+): () => void {
+  channelChangedListeners.add(cb);
+  return () => {
+    channelChangedListeners.delete(cb);
   };
 }
 
@@ -343,11 +369,15 @@ async function runCustomGisSignIn(
         include_granted_scopes: true,
         callback: (resp: any) => {
           if (resp?.error) {
+            const origin = typeof window !== 'undefined' ? window.location.origin : '';
+            const errCode = String(resp.error || '');
             reject(
               new Error(
-                resp.error === 'access_denied'
+                errCode === 'access_denied'
                   ? 'YouTube permissions were declined on the Google consent screen.'
-                  : resp.error_description || `Google OAuth error: ${resp.error}`
+                  : errCode === 'origin_mismatch' || errCode === 'redirect_uri_mismatch'
+                  ? `This site URL (${origin}) is not yet added to Authorized JavaScript origins in Google Cloud Console → Credentials → OAuth 2.0 Client ID.`
+                  : resp.error_description || `Google OAuth error: ${errCode}`
               )
             );
             return;
@@ -674,6 +704,7 @@ export async function signOutYouTube(): Promise<void> {
   cachedAccessToken = null;
   cachedTokenExpiresAt = 0;
   cachedUserEmail = null;
+  setCachedYouTubeChannel(null);
   try {
     if (prevToken && resolvedCustomClientId && (window as any)?.google?.accounts?.oauth2?.revoke) {
       (window as any).google.accounts.oauth2.revoke(prevToken, () => {});
@@ -808,13 +839,15 @@ export async function fetchYouTubeChannelDirect(
     );
   }
 
-  return {
+  const linked: LinkedYouTubeChannel = {
     channelId: channel.id,
     title: channel.snippet?.title || 'YouTube Channel',
     thumbnailUrl: channel.snippet?.thumbnails?.default?.url || '',
     subscriberCount: channel.statistics?.subscriberCount || '0',
     userEmail: fallbackEmail,
   };
+  setCachedYouTubeChannel(linked);
+  return linked;
 }
 
 export async function fetchOwnActiveYouTubeBroadcast(accessToken: string): Promise<{

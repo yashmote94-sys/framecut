@@ -56,18 +56,40 @@ AI-powered video clipping, live stream auto-capture, and YouTube Shorts publishi
    npm start
    ```
 
-## YouTube OAuth Setup (Optional)
+## Free Public Hosting (No Credit Card Required)
 
-If you deploy your own copy and want direct YouTube Shorts uploads:
+This repository includes a production `Dockerfile` (with **Node.js 22**, **FFmpeg**, and English/Hindi subtitle fonts preinstalled) plus `render.yaml`, so you can publish FrameCut with a permanent HTTPS URL for free.
 
-1. Create a Web OAuth 2.0 Client ID in Google Cloud Console with the **YouTube Data API v3** enabled.
-2. Add your app origin (e.g., `http://localhost:3000` or your production URL) under **Authorized JavaScript origins**.
-3. Set `YOUTUBE_OAUTH_CLIENT_ID` in your `.env` file.
+### Option 1: Hugging Face Spaces (Recommended — Free 2 vCPU & 16 GB RAM)
+
+Best for smooth FFmpeg MP4 Shorts rendering without out-of-memory limits:
+
+1. Go to [huggingface.co/new-space](https://huggingface.co/new-space), pick a Space name, choose **Docker → Blank**, select **Public**, and click **Create Space**.
+2. Push this repository to your Space (or upload the files / connect via GitHub Actions).
+3. In your Space **Settings → Variables and secrets**, add:
+   - **Secret:** `GEMINI_API_KEY` = your Gemini API key
+   - **Variable:** `YOUTUBE_OAUTH_CLIENT_ID` = your Google Cloud Web OAuth 2.0 Client ID
+4. Once built, your live public URL will be `https://<your-username>-<space-name>.hf.space`.
+
+### Option 2: Render.com (Free Docker Web Service)
+
+1. Push this repository to GitHub.
+2. Go to [dashboard.render.com](https://dashboard.render.com) → **New → Blueprint** (or **Web Service**), connect your GitHub repo, and select the **Free** plan (`render.yaml` configures Docker + `/api/health` automatically).
+3. Add `GEMINI_API_KEY` and `YOUTUBE_OAUTH_CLIENT_ID` in **Environment Variables** and deploy.
+
+## Public YouTube Direct Shorts Upload Setup
+
+So any visitor on your published URL can click **Sign in with Google** and upload Shorts directly to their YouTube channel:
+
+1. In [Google Cloud Console](https://console.cloud.google.com/apis/credentials), enable **YouTube Data API v3** and open your **Web OAuth 2.0 Client ID**.
+2. Under **Authorized JavaScript origins**, add your live public URL (for example `https://<your-username>-<space-name>.hf.space` or `https://your-app.onrender.com`).
+3. Set `YOUTUBE_OAUTH_CLIENT_ID` to that Client ID in your host's environment variables.
+4. Under **Google Auth Platform → Audience**, publish the app (or add test users) so visitors can sign in with their Google accounts.
 
 ## Security Notes
 
 - All private API keys (`GEMINI_API_KEY`, `TWITCH_CLIENT_SECRET`) are read strictly on the server via `process.env` and never exposed to the browser.
-- `.env` files and local chat/screenshot attachments (`public/assets/aistudio/`) are excluded via `.gitignore`.
+- `.env` files and local chat/screenshot attachments (`public/assets/aistudio/`) are excluded via `.gitignore` and `.dockerignore`.
 - Before pushing to a public GitHub repository, replace `firebase-applet-config.json` with your own Firebase Web App config if you are self-hosting outside this workspace.
 
 ## License

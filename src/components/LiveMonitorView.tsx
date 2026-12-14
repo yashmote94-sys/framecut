@@ -69,6 +69,7 @@ import {
   initYouTubeAuth,
   isYouTubeAuthExpiredError,
   isYouTubeTokenExpired,
+  onYouTubeChannelChanged,
   onYouTubeTokenExpired,
   onYouTubeTokenRenewed,
   refreshYouTubeToken,
@@ -361,6 +362,18 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
       setYtAutoRenewCount((c) => c + 1);
     });
+    const unsubChannel = onYouTubeChannelChanged((channel) => {
+      setYtChannel(channel);
+      if (channel) {
+        setYtError(null);
+        setYtSessionExpired(false);
+        setYtMinutesLeft(getYouTubeTokenMinutesRemaining());
+      } else {
+        setYtSessionExpired(false);
+        setYtMinutesLeft(0);
+        setAutoUploadYouTube(false);
+      }
+    });
     void fetchLinkedTwitchChannel();
 
     const handlePopupMessage = (event: MessageEvent) => {
@@ -382,6 +395,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       unsub();
       unsubExpired();
       unsubRenewed();
+      unsubChannel();
       window.removeEventListener('message', handlePopupMessage);
     };
   }, []);

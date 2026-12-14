@@ -18,6 +18,9 @@ import {
   Zap,
   Crop,
   RotateCcw,
+  UploadCloud,
+  ExternalLink,
+  CheckCircle2,
 } from 'lucide-react';
 import type {
   AspectRatio,
@@ -44,6 +47,18 @@ import {
   getGameplayCropBox,
 } from '../utils/facecamLayout';
 import { detectFacecamFromVideoUrl } from '../utils/facecamDetector';
+import { buildYouTubeDescription, mergeVideoHashtags } from '../utils/hashtags';
+import {
+  ensureFreshYouTubeToken,
+  fetchYouTubeChannelDirect,
+  getCachedYouTubeChannel,
+  isYouTubeAuthExpiredError,
+  refreshYouTubeToken,
+  signInWithYouTube,
+  trySilentRefreshYouTubeToken,
+  uploadVideoToYouTubeDirect,
+} from '../utils/youtubeAuth';
+import { dataUrlToBlob } from '../utils/thumbnailGenerator';
 
 interface ClipEditorViewProps {
   project: StudioProject;
@@ -112,6 +127,14 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
   const [isRewritingHook, setIsRewritingHook] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
+  const [isUploadingYt, setIsUploadingYt] = useState(false);
+  const [ytUploadStage, setYtUploadStage] = useState<string>('');
+  const [ytPrivacy, setYtPrivacy] = useState<'private' | 'unlisted' | 'public'>('private');
+  const [ytUploadedResult, setYtUploadedResult] = useState<{
+    title: string;
+    url: string;
+    thumbnailError?: string;
+  } | null>(null);
   const [editorError, setEditorError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [clipThumbnails, setClipThumbnails] = useState<Record<string, string>>({});
@@ -391,6 +414,163 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
     }
   };
 
+  const handleDirectUploadShort = async () => {
+    setEditorError(null);
+    setYtUploadedResult(null);
+    setIsPlaying(false);
+    setIsUploadingYt(true);
+    setExportProgress(0);
+
+    try {
+      // 1. Ensure the visitor is logged into their Google/YouTube account
+      setYtUploadStage('Connecting Google account...');
+      let token = (await ensureFreshYouTubeToken(5)).token;
+      if (!token) {
+        const authRes = await signInWithYouTube();
+        token = authRes.accessToken;
+        await fetchYouTubeChannelDirect(token, authRes.user.email || undefined).catch(() => {});
+      } else if (!getCachedYouTubeChannel()) {
+        await fetchYouTubeChannelDirect(token).catch(() => {});
+      }
+
+      // 2. Generate AI cover thumbnail + render YouTube-ready CFR MP4 Short
+      setYtUploadStage('Generating AI thumbnail...');
+      const thumbResult = await handleGenerateThumbnail(activeClip, undefined, 23);
+      const thumbnailDataUrl = thumbResult?.dataUrl || clipThumbnails[activeClip.id];
+
+      setYtUploadStage('Rendering Short...');
+      const result = await renderAndExportClip({
+        videoUrl: project.videoUrl,
+        coverImageUrl: project.coverImageUrl,
+        audioBase64: activeClip.audioBase64,
+        startSec: activeClip.startSec,
+        endSec: activeClip.endSec,
+        aspectRatio,
+        reframeMode,
+        reframeFocusX: activeClip.reframeFocusX,
+        facecamPosition,
+        facecamBox: activeClip.facecamBox,
+        gameplayBox: activeClip.gameplayBox,
+        segments: activeClip.segments,
+        captionTheme,
+        title: activeClip.title,
+        viralEdit: activeClip.viralEdit,
+        thumbnailCoverBlob: thumbResult?.coverBlob,
+        onProgress: (pct) => {
+          setExportProgress(pct);
+          setYtUploadStage(`Rendering Short ${pct}%`);
+        },
+      });
+
+      const blobUrl = URL.createObjectURL(result.blob);
+      const srtContent = generateSrt(activeClip.segments, activeClip.startSec);
+      const clipTitle = activeClip.social.youtubeTitle || activeClip.title;
+
+      const merged = mergeVideoHashtags({
+        gameName: activeClip.detectedGame,
+        streamerName: activeClip.detectedStreamer,
+        aiHashtags: activeClip.social.hashtags,
+        sourceTitle: project.title,
+        clipTitle,
+      });
+      const description = buildYouTubeDescription({
+        caption: activeClip.social.tiktokCaption,
+        hashtags: merged.hashtags,
+        gameName: merged.resolvedGame,
+        streamerName: merged.resolvedStreamer,
+        fallbackText: activeClip.hookLine || clipTitle,
+        engagementQuestion: activeClip.social.pinnedComment,
+        ctaLine: activeClip.viralEdit?.ctaLine,
+      });
+
+      let thumbnailBlob: Blob | undefined;
+      if (thumbnailDataUrl) {
+        try {
+          thumbnailBlob = await dataUrlToBlob(thumbnailDataUrl);
+        } catch {
+          thumbnailBlob = undefined;
+        }
+      }
+
+      // 3. Upload directly from browser to the user's YouTube channel
+      setYtUploadStage(`Uploading to YouTube (${ytPrivacy})...`);
+      const runUpload = (activeToken: string) =>
+        uploadVideoToYouTubeDirect({
+          accessToken: activeToken,
+          videoBlob: result.blob,
+          title: clipTitle,
+          description,
+          tags: merged.youtubeTags,
+          privacyStatus: ytPrivacy,
+          thumbnailBlob,
+        });
+
+      let uploaded;
+      try {
+        uploaded = await runUpload(token);
+      } catch (firstErr: any) {
+        if (isYouTubeAuthExpiredError(firstErr)) {
+          const silent = await trySilentRefreshYouTubeToken({ timeoutMs: 8000 });
+          if (silent.ok && silent.accessToken) {
+            uploaded = await runUpload(silent.accessToken);
+          } else {
+            const refreshed = await refreshYouTubeToken(true);
+            await fetchYouTubeChannelDirect(refreshed.accessToken, refreshed.user.email || undefined).catch(() => {});
+            uploaded = await runUpload(refreshed.accessToken);
+          }
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const shortsUrl = uploaded.shortsUrl || uploaded.url || '';
+      onClipExported({
+        id: `exp-${Date.now()}`,
+        projectTitle: project.title,
+        clipTitle,
+        aspectRatio,
+        durationSec: result.durationSec,
+        viralityScore: activeClip.virality.overall,
+        createdAt: new Date().toISOString(),
+        blobUrl,
+        fileSizeBytes: result.blob.size,
+        mimeType: result.mimeType,
+        srtContent,
+        hashtags: activeClip.social.hashtags,
+        caption: activeClip.social.tiktokCaption,
+        gameName: activeClip.detectedGame,
+        streamerName: activeClip.detectedStreamer,
+        reframeMode,
+        facecamPosition,
+        facecamBox: activeClip.facecamBox,
+        gameplayBox: activeClip.gameplayBox,
+        pinnedComment: activeClip.social.pinnedComment,
+        ctaLine: activeClip.viralEdit?.ctaLine,
+        thumbnailDataUrl,
+        thumbnailUploaded: uploaded.thumbnailUploaded,
+        uploadedTo: [
+          {
+            platform: 'youtube',
+            url: shortsUrl,
+            videoId: uploaded.videoId,
+            uploadedAt: new Date().toISOString(),
+          },
+        ],
+      });
+
+      setYtUploadedResult({
+        title: clipTitle,
+        url: shortsUrl,
+        thumbnailError: uploaded.thumbnailError,
+      });
+    } catch (err: any) {
+      setEditorError(err?.message || 'YouTube Short upload failed.');
+    } finally {
+      setIsUploadingYt(false);
+      setYtUploadStage('');
+    }
+  };
+
   const handleDownloadSrt = () => {
     const srt = generateSrt(activeClip.segments, activeClip.startSec);
     const blob = new Blob([srt], { type: 'text/plain;charset=utf-8' });
@@ -478,23 +658,95 @@ export const ClipEditorView: React.FC<ClipEditorViewProps> = ({
           <button
             type="button"
             onClick={handleExportVideo}
-            disabled={isExporting}
-            className="inline-flex items-center gap-2 rounded-lg bg-[#B8FF3B] px-4 py-2 text-xs font-semibold text-[#090A0D] hover:bg-[#c8ff63] disabled:opacity-60 whitespace-nowrap shrink-0"
+            disabled={isExporting || isUploadingYt}
+            className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-[#12141A] px-3.5 py-2 text-xs font-medium text-white hover:border-white/30 disabled:opacity-60 whitespace-nowrap shrink-0"
           >
             {isExporting ? (
               <>
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#B8FF3B]" />
                 Rendering {exportProgress}%
               </>
             ) : (
               <>
                 <Download className="h-3.5 w-3.5" />
-                Export Clip (.mp4)
+                Export .mp4
               </>
             )}
           </button>
+
+          <div className="inline-flex items-center rounded-lg border border-white/15 bg-[#12141A] overflow-hidden shrink-0">
+            <select
+              aria-label="YouTube Short privacy"
+              value={ytPrivacy}
+              disabled={isUploadingYt || isExporting}
+              onChange={(e) => setYtPrivacy(e.target.value as 'private' | 'unlisted' | 'public')}
+              className="bg-[#12141A] px-2.5 py-2 text-xs font-medium text-slate-200 focus:outline-none border-r border-white/10"
+            >
+              <option value="private">Private</option>
+              <option value="unlisted">Unlisted</option>
+              <option value="public">Public</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => void handleDirectUploadShort()}
+              disabled={isUploadingYt || isExporting}
+              className="inline-flex items-center gap-2 bg-[#B8FF3B] px-4 py-2 text-xs font-semibold text-[#090A0D] hover:bg-[#c8ff63] disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              {isUploadingYt ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  {ytUploadStage || 'Uploading...'}
+                </>
+              ) : (
+                <>
+                  <UploadCloud className="h-3.5 w-3.5" />
+                  Upload Short to YouTube
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </div>
+
+      {ytUploadedResult && (
+        <div
+          role="status"
+          className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-100"
+        >
+          <span className="inline-flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+            <span>
+              Published <strong>"{ytUploadedResult.title}"</strong> to YouTube!
+              {ytUploadedResult.thumbnailError ? ` (${ytUploadedResult.thumbnailError})` : ''}
+            </span>
+          </span>
+          <div className="flex items-center gap-3 shrink-0">
+            <a
+              href={ytUploadedResult.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded bg-[#B8FF3B] px-2.5 py-1 text-[11px] font-semibold text-[#090A0D] hover:bg-[#c8ff63]"
+            >
+              <ExternalLink className="h-3 w-3" />
+              Watch Short on YouTube
+            </a>
+            <button
+              type="button"
+              onClick={onGoToExports}
+              className="underline text-emerald-200 hover:text-white"
+            >
+              View in Exports
+            </button>
+            <button
+              type="button"
+              onClick={() => setYtUploadedResult(null)}
+              className="underline text-slate-300 hover:text-white"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {editorError && (
         <div

@@ -17,6 +17,8 @@ import { formatDurationCompact, formatFileSize } from '../utils/timecode';
 import { buildYouTubeDescription, mergeVideoHashtags } from '../utils/hashtags';
 import {
   ensureFreshYouTubeToken,
+  fetchYouTubeChannelDirect,
+  getCachedYouTubeChannel,
   getYouTubeAccessToken,
   isYouTubeAuthExpiredError,
   refreshYouTubeToken,
@@ -45,6 +47,7 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
   const [confirmUploadItem, setConfirmUploadItem] = useState<ExportedClipItem | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [batchUploadLimit, setBatchUploadLimit] = useState<number | null>(10);
+  const [uploadPrivacy, setUploadPrivacy] = useState<'private' | 'unlisted' | 'public'>('private');
   const [batchUploading, setBatchUploading] = useState(false);
   const [batchProgress, setBatchProgress] = useState<string | null>(null);
   const stopBatchRef = useRef(false);
@@ -161,6 +164,9 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
       if (!token) {
         const authRes = await refreshYouTubeToken(true).catch(() => signInWithYouTube());
         token = authRes.accessToken;
+        await fetchYouTubeChannelDirect(token, authRes.user.email || undefined).catch(() => {});
+      } else if (!getCachedYouTubeChannel()) {
+        await fetchYouTubeChannelDirect(token).catch(() => {});
       }
 
       const blob = await fetch(item.blobUrl).then((r) => r.blob());
@@ -222,7 +228,7 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
           title: item.clipTitle,
           description,
           tags: merged.youtubeTags,
-          privacyStatus: 'private',
+          privacyStatus: uploadPrivacy,
           thumbnailBlob,
         });
 
@@ -296,6 +302,9 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
       if (!token) {
         const authRes = await refreshYouTubeToken(true).catch(() => signInWithYouTube());
         token = authRes.accessToken;
+        await fetchYouTubeChannelDirect(token, authRes.user.email || undefined).catch(() => {});
+      } else if (!getCachedYouTubeChannel()) {
+        await fetchYouTubeChannelDirect(token).catch(() => {});
       }
       for (let i = 0; i < batch.length; i++) {
         if (stopBatchRef.current) break;
@@ -427,6 +436,17 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
                   }}
                   className="w-14 rounded-md border border-white/10 bg-[#090A0D] px-2 py-1 font-mono-tabular text-[11px] text-white placeholder-slate-500 focus:border-[#B8FF3B] focus:outline-none disabled:opacity-50"
                 />
+                <select
+                  aria-label="YouTube upload privacy"
+                  value={uploadPrivacy}
+                  disabled={batchUploading}
+                  onChange={(e) => setUploadPrivacy(e.target.value as 'private' | 'unlisted' | 'public')}
+                  className="ml-1 rounded-md border border-white/10 bg-[#090A0D] px-2 py-1 text-[11px] font-medium text-slate-200 focus:border-[#B8FF3B] focus:outline-none disabled:opacity-50"
+                >
+                  <option value="private">Private</option>
+                  <option value="unlisted">Unlisted</option>
+                  <option value="public">Public</option>
+                </select>
               </div>
 
               {batchUploading ? (
@@ -714,8 +734,21 @@ export const ExportsView: React.FC<ExportsViewProps> = ({
               Upload "{confirmUploadItem.clipTitle}" to YouTube?
             </h3>
             <p className="text-sm text-slate-300 leading-relaxed mb-3">
-              This will upload your {confirmUploadItem.aspectRatio} Short and its unique AI-generated thumbnail to your linked YouTube channel as a Private draft.
+              This will upload your {confirmUploadItem.aspectRatio} Short and its unique AI-generated thumbnail directly to your logged-in YouTube channel.
             </p>
+            <div className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#090A0D] px-3 py-2">
+              <span className="text-xs text-slate-400">YouTube Visibility</span>
+              <select
+                aria-label="YouTube visibility"
+                value={uploadPrivacy}
+                onChange={(e) => setUploadPrivacy(e.target.value as 'private' | 'unlisted' | 'public')}
+                className="rounded border border-white/15 bg-[#12141A] px-2.5 py-1 text-xs font-medium text-white focus:border-[#B8FF3B] focus:outline-none"
+              >
+                <option value="private">Private</option>
+                <option value="unlisted">Unlisted</option>
+                <option value="public">Public</option>
+              </select>
+            </div>
             <div className="mb-4 rounded-lg border border-white/10 bg-[#090A0D] p-2.5">
               <div className="flex items-center justify-between mb-2">
                 <span className="text-[11px] font-medium text-slate-400">

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { TopBar } from './components/TopBar';
 import type { StudioView } from './components/TopBar';
 import { IngestionView } from './components/IngestionView';
@@ -12,10 +12,18 @@ import type {
   CaptionThemeConfig,
   ClipCandidate,
   ExportedClipItem,
+  LinkedYouTubeChannel,
   StudioProject,
 } from './types/studio';
 import { prepareMediaForTranscription } from './utils/audioExtractor';
 import { parseApiResponse } from './utils/safeFetch';
+import {
+  fetchYouTubeChannelDirect,
+  getCachedYouTubeChannel,
+  onYouTubeChannelChanged,
+  signInWithYouTube,
+  signOutYouTube,
+} from './utils/youtubeAuth';
 
 export default function App() {
   const [activeView, setActiveView] = useState<StudioView>('studio');
@@ -39,6 +47,41 @@ export default function App() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingStep, setProcessingStep] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [ytChannel, setYtChannel] = useState<LinkedYouTubeChannel | null>(() =>
+    getCachedYouTubeChannel()
+  );
+  const [ytConnecting, setYtConnecting] = useState(false);
+  const [ytAuthError, setYtAuthError] = useState<{ message: string; helpUrl?: string } | null>(null);
+
+  useEffect(() => {
+    return onYouTubeChannelChanged((channel) => {
+      setYtChannel(channel);
+      if (channel) setYtAuthError(null);
+    });
+  }, []);
+
+  const handleConnectYouTubeGlobal = async () => {
+    setYtAuthError(null);
+    setYtConnecting(true);
+    try {
+      const { user, accessToken } = await signInWithYouTube();
+      const linked = await fetchYouTubeChannelDirect(accessToken, user.email || undefined);
+      setYtChannel(linked);
+    } catch (err: any) {
+      setYtAuthError({
+        message: err?.message || 'Google sign-in failed.',
+        helpUrl: err?.helpUrl,
+      });
+    } finally {
+      setYtConnecting(false);
+    }
+  };
+
+  const handleDisconnectYouTubeGlobal = async () => {
+    await signOutYouTube();
+    setYtChannel(null);
+    setYtAuthError(null);
+  };
 
   const activeProject =
     projects.find((p) => p.id === activeProjectId) || projects[0];
@@ -222,7 +265,41 @@ export default function App() {
         exportCount={exportsList.length}
         hasActiveProject={Boolean(activeProject)}
         isLiveMonitoring={isLiveMonitoring}
+        ytChannel={ytChannel}
+        ytConnecting={ytConnecting}
+        onConnectYouTube={() => void handleConnectYouTubeGlobal()}
+        onDisconnectYouTube={() => void handleDisconnectYouTubeGlobal()}
       />
+
+      {ytAuthError && (
+        <div
+          role="alert"
+          className="mx-auto max-w-[1520px] px-6 pt-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-200">
+            <span>
+              {ytAuthError.message}{' '}
+              {ytAuthError.helpUrl && (
+                <a
+                  href={ytAuthError.helpUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline font-semibold text-[#B8FF3B] hover:text-white"
+                >
+                  Open setup page
+                </a>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => setYtAuthError(null)}
+              className="underline hover:text-white shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {activeView === 'studio' && (
         <IngestionView
